@@ -84,6 +84,9 @@ func (h *StatsHandler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error { return
 // it.
 func (h *StatsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	r, _ = withDefenseSnapshotHolder(r)
+	// Before anything else reads the request: no later handler, and no
+	// upstream, ever sees the test-request tag (visitor_tag.go).
+	visitorTag := stripVisitorTag(r)
 	if h.HolderOnly {
 		return next.ServeHTTP(w, r)
 	}
@@ -120,7 +123,7 @@ func (h *StatsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next ca
 	servErr := next.ServeHTTP(wrapped, r)
 
 	dur := time.Since(start)
-	h.record(r, wrapped, dur, servErr, healthResponseBefore, foldID, folded)
+	h.record(r, wrapped, dur, servErr, healthResponseBefore, foldID, folded, visitorTag)
 	return servErr
 }
 
@@ -129,13 +132,17 @@ func (h *StatsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next ca
 // and the unique-clients set.
 //
 // foldID and folded come from the fold_hosts table, read before the chain ran.
+// visitorTag is the test-request tag ServeHTTP stripped. When it verifies for
+// the resolved vhost, the request is a test request: its request_event row is
+// marked test_request, and the counters, domain health and unique clients
+// skip it.
 //
 // In legacy mode (mode_v2 off) request_events logs exactly one row per
 // SERVED request (blocked/challenged requests excluded), preserving the
 // original wire bytes. In mode_v2 every request — served, blocked,
 // rate-limited, or challenged — is logged with a disposition; terminal
 // challenges (no vhost_id) are logged under vhost_id=0 with a host field.
-func (h *StatsHandler) record(r *http.Request, w *recorder, dur time.Duration, servErr error, healthResponseBefore domainHealthResponseSnapshot, foldID uint32, folded bool) {
+func (h *StatsHandler) record(r *http.Request, w *recorder, dur time.Duration, servErr error, healthResponseBefore domainHealthResponseSnapshot, foldID uint32, folded bool, visitorTag string) {
 	// Keep the original generation authoritative, including early terminal rows.
 	// Delivery completion is optional for test AppRef stubs and never blocks on I/O.
 	if app, ok := h.app.(interface{ finishHTTPRecord() }); ok {
@@ -191,11 +198,12 @@ func (h *StatsHandler) record(r *http.Request, w *recorder, dur time.Duration, s
 		return
 	}
 
+	testRequest := h.isTestRequest(visitorTag, vhostID)
 	reason := blockReason(repl, servErr)
 	origin := classifyOrigin(repl, servErr, reason)
 	if healthRecorder, ok := h.app.(interface {
 		RecordDomainHealth(domainHealthKey, domainHealthCounter)
-	}); ok {
+	}); ok && !testRequest {
 		if configurationKey := domainHealthConfigurationKey(r.Context()); configurationKey != "" {
 			delta := domainHealthCounter{RequestCount: 1}
 			// A written response stays evidence even if the client cancels afterwards.
@@ -241,8 +249,10 @@ func (h *StatsHandler) record(r *http.Request, w *recorder, dur time.Duration, s
 		LatBucket:  BucketForUs(durationUs),
 	}
 
-	h.app.Record(k, d)
-	metricRequestsTotal.WithLabelValues(origin).Inc()
+	if !testRequest {
+		h.app.Record(k, d)
+		metricRequestsTotal.WithLabelValues(origin).Inc()
+	}
 
 	// Header-derived identity, with any managed Header value masked.
 	identity := telemetryIdentity(r)
@@ -254,7 +264,9 @@ func (h *StatsHandler) record(r *http.Request, w *recorder, dur time.Duration, s
 	// original wire shape (V2 unset).
 	if modeV2 {
 		disp := deriveDisposition(reason, outcome)
-		h.app.RecordRequestEvent(h.buildRequestEventRow(r, w, dur, servErr, repl, identity, k.VhostID, "", disp))
+		row := h.buildRequestEventRow(r, w, dur, servErr, repl, identity, k.VhostID, "", disp)
+		row.TestRequest = testRequest
+		h.app.RecordRequestEvent(row)
 	} else if reason == "" {
 		path := telemetryPath(r)
 		h.app.RecordRequestEvent(requestEventRow{
@@ -274,6 +286,7 @@ func (h *StatsHandler) record(r *http.Request, w *recorder, dur time.Duration, s
 			BytesOut:      responseBytes(w),
 			DurationUs:    durationUs,
 			DefenseExempt: k.DefenseExempt,
+			TestRequest:   testRequest,
 		})
 	}
 
@@ -283,7 +296,7 @@ func (h *StatsHandler) record(r *http.Request, w *recorder, dur time.Duration, s
 	// from the same IP behind a NAT will collapse, mobile clients
 	// rotating IPs will split. Good enough for "rough number of
 	// distinct clients in this window."
-	if salt := h.app.HashSalt(); salt != "" {
+	if salt := h.app.HashSalt(); salt != "" && !testRequest {
 		hash := ClientHash(identity.hashIP, identity.userAgent, salt)
 		h.app.RecordUnique(k.TsUnixMin, k.VhostID, hash)
 	}
