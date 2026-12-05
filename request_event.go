@@ -31,6 +31,9 @@ type requestEventRow struct {
 	DurationUs    uint64
 	SampleRate    uint16
 	DefenseExempt bool
+	// TestRequest marks an Abuse Monitor test request whose tag verified
+	// (visitor_tag.go). Emitted only when true, so other rows keep their bytes.
+	TestRequest bool
 
 	// --- mode_v2 fields (emitted only when V2 is true) ---
 	// TsUnixMs is epoch milliseconds (kept alongside TsUnixSec/`ts` for
@@ -128,6 +131,9 @@ func encodeRequestEventRow(w *gzip.Writer, ps uint32, row requestEventRow) error
 	}
 	if row.DefenseExempt {
 		b.WriteString(`,"defense_exempt":true`)
+	}
+	if row.TestRequest {
+		b.WriteString(`,"test_request":true`)
 	}
 	b.WriteString("}\n")
 	_, err := w.Write([]byte(b.String()))
