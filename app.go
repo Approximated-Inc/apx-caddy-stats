@@ -216,6 +216,11 @@ type StatsApp struct {
 	DefenseExemptionTelemetry bool `json:"defense_exemption_telemetry,omitempty"`
 	DefensePolicyEvidenceV2   bool `json:"defense_policy_evidence_v2,omitempty"`
 
+	// VisitorTagKeyValue is this cluster's key for Abuse Monitor test-request
+	// tags (visitor_tag.go). Empty: no tag verifies, and the tag header is
+	// still stripped from every request.
+	VisitorTagKeyValue string `json:"visitor_tag_key,omitempty"`
+
 	// FoldHosts names the vhost of each domain served by the cluster's catch-all
 	// route, which has no vhost_id of its own: canonical host to vhost id. The
 	// table lives here so nothing in the handler chain can read or change it.
@@ -894,6 +899,14 @@ func (a *StatsApp) uniquesEmpty() bool {
 // Empty string disables unique-clients tracking — handlers should skip
 // computing the hash when this returns "".
 func (a *StatsApp) HashSalt() string { return a.hashSalt }
+
+// VisitorTagKey is the configured test-request tag key, nil when unset.
+func (a *StatsApp) VisitorTagKey() []byte {
+	if a.VisitorTagKeyValue == "" {
+		return nil
+	}
+	return []byte(a.VisitorTagKeyValue)
+}
 
 // RecordUnique adds a hashed client identifier to the per-(vhost,minute)
 // set. Called once per request from the handler. No-op when the salt is
