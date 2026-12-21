@@ -53,6 +53,10 @@ type requestEventRow struct {
 	RequestID             string
 	UpstreamFailureReason string
 	V2                    bool
+	// ChallengeAnswer carries the apx_challenge answer vars on challenge_*
+	// rows (challenge_answer.go). Each present var is appended after
+	// upstream_failure_reason; absent vars are omitted.
+	ChallengeAnswer challengeAnswerVars
 }
 
 // encodeRequestEventRow writes one NDJSON line for a raw request_event row.
@@ -64,6 +68,9 @@ type requestEventRow struct {
 // ts_ms, machine_id, machine_seq, disposition, host, request_id. This keeps the
 // legacy prefix byte-identical for non-v2 rows (old configs / old ingest).
 // Failed v2 rows additionally append upstream_failure_reason after request_id.
+// Challenge v2 rows then append each challenge answer var the challenge
+// plugin set (challenge_answer, challenge_answer_reason, challenge_fetch_mode,
+// challenge_fetch_dest, challenge_fetch_site, challenge_prefetch).
 //
 // ts is second-precision RFC3339 (formatTsSec). String fields go through
 // writeString so arbitrary-byte values (path, ua) are JSON-escaped.
@@ -128,6 +135,7 @@ func encodeRequestEventRow(w *gzip.Writer, ps uint32, row requestEventRow) error
 			b.WriteByte(',')
 			writeString(&b, "upstream_failure_reason", row.UpstreamFailureReason)
 		}
+		row.ChallengeAnswer.write(&b)
 	}
 	if row.DefenseExempt {
 		b.WriteString(`,"defense_exempt":true`)
