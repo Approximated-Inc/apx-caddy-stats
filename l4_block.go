@@ -1,8 +1,8 @@
 package apxstats
 
 import (
-	"compress/gzip"
 	"fmt"
+	"io"
 	"net/netip"
 	"strings"
 	"time"
@@ -130,7 +130,7 @@ func (a *StatsApp) l4BlockSnapshot(flushMinute uint32) map[l4BlockKey]uint64 {
 	return snap
 }
 
-func encodeL4BlockRow(w *gzip.Writer, ps uint32, key l4BlockKey, count uint64) error {
+func encodeL4BlockRow(w io.Writer, ps uint32, key l4BlockKey, count uint64) error {
 	var b strings.Builder
 	b.Grow(160)
 	b.WriteByte('{')

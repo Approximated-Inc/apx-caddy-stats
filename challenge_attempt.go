@@ -1,7 +1,7 @@
 package apxstats
 
 import (
-	"compress/gzip"
+	"io"
 	"strings"
 )
 
@@ -67,7 +67,7 @@ const challengeVhostMaxBytes = 255
 // outcome was recorded (k.tsMin). Matches the `normalize_challenge_attempt_row/1` clause in the
 // Phoenix analytics ingest controller, which downcases vhost,
 // canonicalizes ip, whitelists outcome, and floors attempt_count at 1.
-func encodeChallengeAttemptRow(w *gzip.Writer, ps uint32, k challengeAttemptKey, count uint64) error {
+func encodeChallengeAttemptRow(w io.Writer, ps uint32, k challengeAttemptKey, count uint64) error {
 	var b strings.Builder
 	b.Grow(160)
 	b.WriteByte('{')

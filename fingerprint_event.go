@@ -1,7 +1,7 @@
 package apxstats
 
 import (
-	"compress/gzip"
+	"io"
 	"strings"
 )
 
@@ -41,7 +41,7 @@ type fingerprintCounter struct{ ConnectionCount uint64 }
 // encodeL4FingerprintRow emits one `_type: "l4_fingerprint"` NDJSON row.
 //
 //	{"_type":"l4_fingerprint","ts":"...","proxy_server_id":N,"ja3":"...","ja4":"...","outcome":"...","connection_count":N}
-func encodeL4FingerprintRow(w *gzip.Writer, ps, ts uint32, ja3, ja4, outcome string, count uint64) error {
+func encodeL4FingerprintRow(w io.Writer, ps, ts uint32, ja3, ja4, outcome string, count uint64) error {
 	var b strings.Builder
 	b.Grow(224)
 	b.WriteByte('{')
@@ -66,7 +66,7 @@ func encodeL4FingerprintRow(w *gzip.Writer, ps, ts uint32, ja3, ja4, outcome str
 // encodeL4FingerprintIpRow emits one `_type: "l4_fingerprint_ip"` NDJSON row.
 //
 //	{"_type":"l4_fingerprint_ip","ts":"...","proxy_server_id":N,"ja4":"...","ip":"...","connection_count":N}
-func encodeL4FingerprintIpRow(w *gzip.Writer, ps, ts uint32, ja4, ip string, count uint64) error {
+func encodeL4FingerprintIpRow(w io.Writer, ps, ts uint32, ja4, ip string, count uint64) error {
 	var b strings.Builder
 	b.Grow(192)
 	b.WriteByte('{')

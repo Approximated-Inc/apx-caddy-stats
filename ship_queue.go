@@ -32,14 +32,18 @@ func (c ingestRuntime) shutdownDeadlineOrDefault() time.Duration {
 	return defaultShutdownDeadlineMs * time.Millisecond
 }
 
-// shipJob is one encoded batch waiting to ship.
+// shipJob is one encoded flush waiting to ship: one queue entry however many
+// parts it has, so its parts never push each other out or ship out of turn.
 type shipJob struct {
-	body     []byte
-	rows     int
-	retries  int
-	shutdown bool // ship under the shutdown deadline and a retired slot
+	parts    []batchPart // left to ship, in order
+	rows     int         // rows in parts
+	retries  int         // per part
+	shutdown bool        // ship under the shutdown deadline and a retired slot
 	health   *domainHealthLease
-	carry    *challengeCarry // challenge minutes and loss rows this batch carries
+	// healthParts counts parts holding the health frame (two once halved).
+	healthParts int
+	halvings    int             // parts halved after a 413, at most maxHalvings
+	carry       *challengeCarry // challenge minutes and loss rows this flush carries
 }
 
 // shipQueue is a small FIFO with drop-oldest overflow. One consumer
@@ -172,14 +176,13 @@ var processExiting = caddy.Exiting
 
 func (a *StatsApp) enqueueShip(j *shipJob) {
 	if dropped := a.shipQ.push(j); dropped != nil {
-		dropped.health.drop(domainHealthDropQueue)
-		dropped.carry.fail()
-		atomic.AddUint64(&a.dropped, uint64(dropped.rows))
-		metricDroppedRows.Add(float64(dropped.rows))
-		metricShipQueueDroppedRows.Add(float64(dropped.rows))
+		rows := dropped.lose(domainHealthDropQueue)
+		atomic.AddUint64(&a.dropped, uint64(rows))
+		metricDroppedRows.Add(float64(rows))
+		metricShipQueueDroppedRows.Add(float64(rows))
 		if a.logger != nil {
 			a.logger.Warn("apx_stats: ship queue full; dropping oldest batch",
-				zap.Int("rows", dropped.rows))
+				zap.Int("rows", rows))
 		}
 	}
 }
@@ -238,37 +241,73 @@ func (a *StatsApp) shipLoop() {
 			}
 			if !slot {
 				if !acquireRetiredSlot() {
-					j.health.drop(domainHealthDropDelivery)
-					j.carry.fail()
-					a.dropRows(j.rows, "busy", nil)
+					a.dropRows(j.lose(domainHealthDropDelivery), "busy", nil)
 					a.dropQueued("busy")
 					return
 				}
 				slot = true
 			}
 		}
-		err := a.shipWithRetryWait(ctx, wait, j.body, j.retries)
+		err := a.shipParts(ctx, wait, j)
 		switch {
 		case err == nil:
-			j.health.release()
 			if j.shutdown {
 				metricRetiredShip.WithLabelValues("ok").Inc()
 			}
-		case !j.shutdown && !isPermanent(err) && a.tickCtx.Err() != nil:
-			// Retries ended by Stop: put the body back at the head and retry
-			// it under the shutdown deadline instead of dropping it.
+		case !j.shutdown && a.tickCtx.Err() != nil:
+			// Retries ended by Stop: put the parts left back at the head and
+			// retry them under the shutdown deadline instead of dropping them.
 			a.shipQ.pushFront(j)
 		case j.shutdown:
-			j.health.drop(domainHealthDropDelivery)
 			// A retired instance's failure hands its loss to the replacement.
-			j.carry.fail()
-			a.dropRows(j.rows, shipFailureResult(ctx, err), err)
+			a.dropRows(j.lose(domainHealthDropDelivery), shipFailureResult(ctx, err), err)
 		default:
-			j.health.drop(domainHealthDropDelivery)
-			j.carry.fail()
-			a.dropRows(j.rows, "", err)
+			// The ingest is failing: drop the rest of the flush with the part,
+			// as the queue prefers fresher flushes.
+			a.dropRows(j.lose(domainHealthDropDelivery), "", err)
 		}
 	}
+}
+
+// shipParts ships j's parts in order, each with j's retry budget. A part the
+// app refuses as too large is halved in place: the app stores nothing from a
+// 413, so no row is sent twice. A single row, or a part refused once the
+// flush used maxHalvings, is dropped alone, as is a part refused for any
+// other reason. A transient failure returns with that part still first.
+func (a *StatsApp) shipParts(ctx, wait context.Context, j *shipJob) error {
+	for len(j.parts) > 0 {
+		p := j.parts[0]
+		err := a.shipWithRetryWait(ctx, wait, p.body, j.retries)
+		if err != nil && !isPermanent(err) {
+			return err
+		}
+		if isTooLarge(err) && p.rows > 1 && j.halvings < maxHalvings {
+			if halves, herr := halve(p); herr == nil {
+				j.halvings++
+				j.parts = append(halves[:], j.parts[1:]...)
+				if p.marks&partHealth != 0 {
+					j.healthParts++
+				}
+				metricSplitBodies.Inc()
+				continue
+			}
+		}
+		j.parts[0] = batchPart{}
+		j.parts = j.parts[1:]
+		j.rows -= p.rows
+		j.settle(p, err == nil, domainHealthDropDelivery)
+		if err != nil {
+			if isTooLarge(err) {
+				metricTooLargeRows.Add(float64(p.rows))
+			}
+			result := ""
+			if j.shutdown {
+				result = shipFailureResult(ctx, err)
+			}
+			a.dropRows(p.rows, result, err)
+		}
+	}
+	return nil
 }
 
 // dropQueued counts every job still queued as dropped.
@@ -278,8 +317,6 @@ func (a *StatsApp) dropQueued(result string) {
 		if !ok {
 			return
 		}
-		j.health.drop(domainHealthDropDelivery)
-		j.carry.fail()
-		a.dropRows(j.rows, result, nil)
+		a.dropRows(j.lose(domainHealthDropDelivery), result, nil)
 	}
 }

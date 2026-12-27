@@ -303,9 +303,9 @@ func TestRetiredDeliveryLabelsPermanentFailure(t *testing.T) {
 // array, so a retired generation never pins bodies it already shipped.
 func TestShipQueueReleasesConsumedJobs(t *testing.T) {
 	q := newShipQueue()
-	q.push(&shipJob{body: []byte("a")})
-	q.push(&shipJob{body: []byte("b")})
-	q.push(&shipJob{body: []byte("c")}) // drops "a"
+	q.push(bodyJob([]byte("a"), 1, nil))
+	q.push(bodyJob([]byte("b"), 1, nil))
+	q.push(bodyJob([]byte("c"), 1, nil)) // drops "a"
 	backing := q.jobs[:cap(q.jobs)]
 	for range 2 {
 		_, ok := q.pop()
@@ -430,7 +430,7 @@ func TestShipQueueDropsOldest(t *testing.T) {
 	}
 	a.shipQ = newShipQueue()
 	for _, b := range bodies {
-		a.enqueueShip(&shipJob{body: b, rows: 1})
+		a.enqueueShip(bodyJob(b, 1, nil))
 	}
 	require.EqualValues(t, 1, a.Dropped())
 

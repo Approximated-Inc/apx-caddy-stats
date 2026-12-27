@@ -1,7 +1,7 @@
 package apxstats
 
 import (
-	"compress/gzip"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -111,17 +111,27 @@ type challengeCarry struct {
 
 // fail returns the carry to the loss map after a drop or failed delivery.
 // Nil-safe.
-func (c *challengeCarry) fail() {
+func (c *challengeCarry) fail() { c.failSome(true, true) }
+
+// failSome returns the minutes, the loss rows or both, each at most once: a
+// split flush returns only what a lost part held. A lost part of challenge
+// rows returns every minute of the flush, which only marks more windows.
+func (c *challengeCarry) failSome(minutes, losses bool) {
 	if c == nil {
 		return
 	}
-	for _, e := range c.minutes {
-		addChallengeLoss(e.ps, e.minute, e.count)
+	if minutes {
+		for _, e := range c.minutes {
+			addChallengeLoss(e.ps, e.minute, e.count)
+		}
+		c.minutes = nil
 	}
-	for _, e := range c.losses {
-		addChallengeLoss(e.ps, e.minute, e.count)
+	if losses {
+		for _, e := range c.losses {
+			addChallengeLoss(e.ps, e.minute, e.count)
+		}
+		c.losses = nil
 	}
-	c.minutes, c.losses = nil, nil
 }
 
 // newChallengeCarry summarises a drained challenge snapshot plus the loss
@@ -154,7 +164,7 @@ func newChallengeCarry(ps uint32, snap map[challengeAttemptKey]uint64, losses []
 //	{"_type":"challenge_loss","ts":"...","proxy_server_id":N,"lost_count":N}
 //
 // ts is the lost minute, not the flush minute.
-func encodeChallengeLossRow(w *gzip.Writer, e challengeLossEntry) error {
+func encodeChallengeLossRow(w io.Writer, e challengeLossEntry) error {
 	var b strings.Builder
 	b.Grow(96)
 	b.WriteByte('{')

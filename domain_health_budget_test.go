@@ -101,7 +101,7 @@ func TestDomainHealthQueuedCreditsReleaseOnEvictionAndDrop(t *testing.T) {
 		body, rows, lease, ok := a.drainAndEncode(false)
 		require.True(t, ok)
 		require.Equal(t, 1, rows)
-		job := &shipJob{body: body, rows: rows, health: lease}
+		job := bodyJob(body, rows, lease)
 		jobs = append(jobs, job)
 		a.enqueueShip(job)
 	}
@@ -142,7 +142,7 @@ func TestDomainHealthDeliveryReleasesCredits(t *testing.T) {
 			a.startShipper()
 			t.Cleanup(a.tickCancel)
 			t.Cleanup(a.attemptCancel)
-			a.enqueueShip(&shipJob{body: body, rows: rows, health: lease})
+			a.enqueueShip(bodyJob(body, rows, lease))
 			a.shipQ.close()
 			if result == "cancelled" {
 				<-entered
@@ -181,7 +181,7 @@ func TestDomainHealthRetryRequeueKeepsCredits(t *testing.T) {
 	a.startShipper()
 	t.Cleanup(a.tickCancel)
 	t.Cleanup(a.attemptCancel)
-	a.enqueueShip(&shipJob{body: body, rows: rows, health: lease})
+	a.enqueueShip(bodyJob(body, rows, lease))
 	a.shipQ.close()
 	<-entered
 	a.tickCancel()

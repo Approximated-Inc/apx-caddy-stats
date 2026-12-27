@@ -1,7 +1,7 @@
 package apxstats
 
 import (
-	"compress/gzip"
+	"io"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -70,7 +70,7 @@ type requestEventRow struct {
 // country/asn/asn_org are intentionally absent — Phoenix enriches those
 // from client_ip at ingest. status and sample_rate are uint16s emitted as
 // numbers via writeUint32 (cast).
-func encodeRequestEventRow(w *gzip.Writer, ps uint32, row requestEventRow) error {
+func encodeRequestEventRow(w io.Writer, ps uint32, row requestEventRow) error {
 	var b strings.Builder
 	b.Grow(448)
 	b.WriteByte('{')
