@@ -47,6 +47,9 @@ type shipJob struct {
 	// to ship counts against the buffers' memory share.
 	gov     *memGovernor
 	charged int
+	// final: the flush drained at Stop. It ships ahead of every job
+	// waiting, parts put back by Stop included.
+	final bool
 }
 
 // newAppShipJob is newShipJob charged to the app's memory governor.
@@ -64,7 +67,7 @@ func (j *shipJob) account() {
 	}
 	n := 0
 	for _, p := range j.parts {
-		n += len(p.body)
+		n += cap(p.body) // what it holds, not what it sends
 	}
 	j.gov.charge(n - j.charged)
 	j.charged = n
@@ -90,25 +93,51 @@ func (q *shipQueue) signal() {
 	}
 }
 
-// push appends j, returning the job dropped to make room (nil if none).
+// push appends j (a final job goes to the head), returning the job dropped
+// to make room (nil if none): the oldest, never the final one.
 func (q *shipQueue) push(j *shipJob) (dropped *shipJob) {
 	q.mu.Lock()
 	if len(q.jobs) >= shipQueueCap {
-		dropped = q.shiftLocked()
+		i := min(q.afterFinalLocked(), len(q.jobs)-1)
+		dropped = q.jobs[i]
+		n := i + copy(q.jobs[i:], q.jobs[i+1:])
+		q.jobs[n] = nil
+		q.jobs = q.jobs[:n]
 	}
-	q.jobs = append(q.jobs, j)
+	if j.final {
+		q.jobs = append([]*shipJob{j}, q.jobs...)
+	} else {
+		q.jobs = append(q.jobs, j)
+	}
 	q.mu.Unlock()
 	q.signal()
 	return dropped
 }
 
-// pushFront requeues a job cut short by Stop, ahead of everything else.
-// Allowed after close: only the consumer calls it.
+// pushFront requeues a job cut short by Stop, ahead of everything but the
+// final flush. Allowed after close: only the consumer calls it.
 func (q *shipQueue) pushFront(j *shipJob) {
 	q.mu.Lock()
-	q.jobs = append([]*shipJob{j}, q.jobs...)
+	i := q.afterFinalLocked()
+	q.jobs = append(q.jobs[:i], append([]*shipJob{j}, q.jobs[i:]...)...)
 	q.mu.Unlock()
 	q.signal()
+}
+
+// finalFirst reports whether the final flush heads the queue.
+func (q *shipQueue) finalFirst() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.jobs) > 0 && q.jobs[0].final
+}
+
+// afterFinalLocked is the index of the first job that is not final.
+func (q *shipQueue) afterFinalLocked() int {
+	i := 0
+	for i < len(q.jobs) && q.jobs[i].final {
+		i++
+	}
+	return i
 }
 
 // shiftLocked removes the head in place and clears the vacated slot, so a
@@ -191,8 +220,11 @@ func (a *StatsApp) startShipper() {
 func (a *StatsApp) beginShutdownShipping() {
 	a.shutdownCtx, a.shutdownCancel = context.WithTimeout(context.Background(), a.cfg.shutdownDeadlineOrDefault())
 	context.AfterFunc(a.shutdownCtx, a.attemptCancel)
-	close(a.shutdownReady)
 }
+
+// finalQueued lets shipLoop ship under the shutdown deadline, once the
+// final flush is queued (or there is none), so it goes first.
+func (a *StatsApp) finalQueued() { close(a.shutdownReady) }
 
 // processExiting reports whether Caddy is exiting the process (it then
 // os.Exits right after stopping apps). A variable so tests can set it.
@@ -258,6 +290,10 @@ func (a *StatsApp) shipLoop() {
 		ctx, wait := a.attemptCtx, a.tickCtx
 		if j.shutdown || a.tickCtx.Err() != nil {
 			<-a.shutdownReady
+			if !j.final && a.shipQ.finalFirst() {
+				a.shipQ.pushFront(j) // behind the final flush
+				continue
+			}
 			ctx, wait = a.shutdownCtx, a.shutdownCtx
 			if !j.shutdown {
 				j.shutdown = true
@@ -278,7 +314,7 @@ func (a *StatsApp) shipLoop() {
 			if j.shutdown {
 				metricRetiredShip.WithLabelValues("ok").Inc()
 			}
-		case !j.shutdown && a.tickCtx.Err() != nil && len(j.parts) > 0:
+		case !j.shutdown && a.tickCtx.Err() != nil && !isPermanent(err):
 			// Retries ended by Stop: put the parts left back at the head and
 			// retry them under the shutdown deadline instead of dropping them.
 			a.shipQ.pushFront(j)
@@ -294,15 +330,17 @@ func (a *StatsApp) shipLoop() {
 }
 
 // shipParts ships j's parts in order, sharing one retry budget and the time
-// a single body had: (retries+1) client timeouts plus the backoffs. No part
-// or retry starts after that time, but a POST under way is never cut for it
-// (cutting one the app has read would send its rows twice), so a flush can
-// run one client timeout past it. A part the app refuses as too large is halved in place: the app stores
-// nothing from a 413, so no row is sent twice. A single row, or a part
-// refused once the flush used maxHalvings, is dropped alone, as is a part
-// refused for any other reason; the first such error is returned once every
-// other part is settled. A transient failure returns with that part still
-// first.
+// a single body had: (retries+1) client timeouts plus the backoffs. No part,
+// retry or backoff starts that would pass that time, but a POST under way is
+// never cut for it (cutting one the app has read would send its rows twice),
+// so a flush can run one client timeout past it. A split part the app
+// refuses as too large is halved in place, never inside an IP's request
+// events that fit: the app stores nothing from a 413, so no row is sent
+// twice. Any other failure returns with that part still first. A permanent
+// one (a 413 on one row, on an unsplit body or past maxHalvings included)
+// loses that part and every part after it, so what arrives is always the
+// flush's first parts: no IP's errors or detections without its passes. The
+// caller drops them.
 func (a *StatsApp) shipParts(ctx, wait context.Context, j *shipJob) error {
 	var mayStart func(time.Time) bool
 	if budget := a.flushBudget(j.retries); budget > 0 {
@@ -310,37 +348,34 @@ func (a *StatsApp) shipParts(ctx, wait context.Context, j *shipJob) error {
 		mayStart = func(at time.Time) bool { return at.Before(end) }
 	}
 	defer j.account()
-	var lost error
 	for len(j.parts) > 0 {
 		j.account()
 		p := j.parts[0]
 		err := a.shipWithRetryWait(ctx, wait, p.body, &j.retries, mayStart)
-		if err != nil && !isPermanent(err) {
-			return err
-		}
-		if isTooLarge(err) && p.rows > 1 && j.halvings < maxHalvings {
-			if halves, herr := halve(p); herr == nil {
-				j.halvings++
-				j.parts = append(halves[:], j.parts[1:]...)
-				metricSplitBodies.Inc()
-				continue
+		if isTooLarge(err) && p.rows > 1 && p.split && j.halvings < maxHalvings {
+			at, herr := halveAt(p)
+			if herr == nil {
+				var halves [2]batchPart
+				if halves, herr = halve(p, at); herr == nil {
+					j.halvings++
+					j.parts = append(halves[:], j.parts[1:]...)
+					metricSplitBodies.Inc()
+					continue
+				}
 			}
 		}
-		j.parts[0] = batchPart{}
-		j.parts = j.parts[1:]
-		j.rows -= p.rows
-		j.settle(p, err == nil, domainHealthDropDelivery)
 		if err != nil {
 			if isTooLarge(err) {
 				metricTooLargeRows.Add(float64(p.rows))
 			}
-			a.dropRows(p.rows, "", err)
-			if lost == nil {
-				lost = err
-			}
+			return err
 		}
+		j.parts[0] = batchPart{}
+		j.parts = j.parts[1:]
+		j.rows -= p.rows
+		j.settle(p, true, domainHealthDropDelivery)
 	}
-	return lost
+	return nil
 }
 
 // flushBudget is how long one body could take on main: every attempt to the

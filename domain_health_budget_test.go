@@ -186,6 +186,7 @@ func TestDomainHealthRetryRequeueKeepsCredits(t *testing.T) {
 	<-entered
 	a.tickCancel()
 	a.beginShutdownShipping()
+	a.finalQueued()
 	close(finish)
 	select {
 	case <-a.shipDone:

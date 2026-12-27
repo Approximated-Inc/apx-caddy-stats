@@ -40,6 +40,7 @@ type limitIngest struct {
 	// stored, when set, runs after the nth POST's rows are kept and before
 	// it is answered: an ingest slow to answer what it already took.
 	stored func(n int)
+	keep   bool // keep each accepted body, for raws
 
 	mu       sync.Mutex
 	posts    int
@@ -51,6 +52,7 @@ type limitIngest struct {
 type limitBody struct {
 	gz, raw, rows int
 	types         map[string]int
+	body          []byte // inflated, only with keep
 }
 
 func newLimitIngest(t *testing.T, maxBody, maxRaw int) *limitIngest {
@@ -99,6 +101,9 @@ func (f *limitIngest) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	b := limitBody{gz: len(body), raw: len(raw), types: map[string]int{}}
+	if f.keep {
+		b.body = raw
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, line := range bytes.Split(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n")) {
@@ -148,6 +153,15 @@ func (f *limitIngest) rowsOnce(t *testing.T) int {
 		total += n
 	}
 	return total
+}
+
+// raws returns the accepted bodies inflated, in order (needs keep).
+func (f *limitIngest) raws() [][]byte {
+	var out [][]byte
+	for _, b := range f.bodies() {
+		out = append(out, b.body)
+	}
+	return out
 }
 
 func (f *limitIngest) bodies() []limitBody {
@@ -318,9 +332,10 @@ func TestRawLimitExactBoundary(t *testing.T) {
 	}
 }
 
-// An ingest whose limit is under the body: the body is refused whole, then
-// halved until the halves fit. Nothing is stored twice or lost.
+// An ingest whose limit is under a split flush's parts: each part refused
+// is halved until the halves fit. Nothing is stored twice or lost.
 func TestTooLargeBodyIsHalvedUntilItFits(t *testing.T) {
+	smallParts(t, 256<<10)
 	f := newLimitIngest(t, 64<<10, appMaxRaw)
 	a := floodApp(t, f.srv.URL)
 	recordWireFlood(a, 500)
@@ -330,8 +345,10 @@ func TestTooLargeBodyIsHalvedUntilItFits(t *testing.T) {
 	require.Positive(t, f.refused)
 }
 
-// One row too large alone is dropped and counted; no other row goes with it.
+// One row too large alone is dropped and counted, with the parts after it
+// (here none hold rows); the rows before it arrive.
 func TestTooLargeSingleRowIsDroppedAlone(t *testing.T) {
+	smallParts(t, 32<<10)
 	f := newLimitIngest(t, 64<<10, appMaxRaw)
 	a := floodApp(t, f.srv.URL)
 	recordWireFlood(a, 200)

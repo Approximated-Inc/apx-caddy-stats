@@ -545,6 +545,7 @@ func runShutdownShipLoop(t *testing.T, a *StatsApp, jobs ...*shipJob) {
 	t.Cleanup(a.tickCancel)
 	t.Cleanup(a.attemptCancel)
 	a.beginShutdownShipping()
+	a.finalQueued()
 	for _, j := range jobs {
 		j.shutdown = true
 		a.enqueueShip(j)

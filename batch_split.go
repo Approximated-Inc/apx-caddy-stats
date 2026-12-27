@@ -42,6 +42,9 @@ type batchPart struct {
 	body   []byte
 	rows   int
 	health int // domain-health rows
+	// split: written in ship order by a split encode (see encodeRowsTo), so
+	// it may be halved after a 413.
+	split bool
 	// minutes of its non-page challenge rows and the loss rows it holds: a
 	// lost part returns them to the loss map.
 	minutes, losses []challengeLossEntry
@@ -164,6 +167,12 @@ func (w *partWriter) close() error {
 		return err
 	}
 	w.cur.body = w.buf.b
+	if cap(w.cur.body) > 2*len(w.cur.body) {
+		// A small part in a large buffer (the first encode's): keep only
+		// what it holds while it waits.
+		w.cur.body = append([]byte(nil), w.cur.body...)
+	}
+	w.cur.split = w.cut.raw > 0
 	w.parts = append(w.parts, w.cur)
 	w.cur, w.raw, w.buf = batchPart{}, 0, w.newBuf()
 	return nil
@@ -181,9 +190,6 @@ func (w *partWriter) finish() ([]batchPart, error) {
 	}
 	if w.abort.gz > 0 && len(w.parts[0].body) > w.abort.gz {
 		return nil, errOverLimits
-	}
-	for i, j := 0, len(w.parts)-1; i < j; i, j = i+1, j-1 {
-		w.parts[i], w.parts[j] = w.parts[j], w.parts[i]
 	}
 	return w.parts, nil
 }
@@ -246,6 +252,10 @@ func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
 				return err
 			}
 			w.hold = true
+		} else if err := w.cutBefore(w.cut.raw + 1); err != nil {
+			// Maybe too large for any part: it starts one of its own and is
+			// cut only where a part could hold no more by either limit.
+			return err
 		}
 		for _, i := range g {
 			if err := encodeRequestEventRow(w, ps, rows[i]); err != nil {
@@ -266,11 +276,75 @@ func isTooLarge(err error) bool {
 	return ok && pe.error == errIngestTooLarge
 }
 
-// halve splits a part at its middle row into two bodies, the second half
-// first (ship order, see finish). Each half's health rows, challenge minutes
-// and loss rows are read back from its own rows.
-func halve(p batchPart) ([2]batchPart, error) {
-	var out [2]batchPart
+// halveAt is where to halve p, in rows: the row boundary nearest the middle
+// that is not inside one IP's run of request events. A part that is one
+// IP's run is cut in the middle, by time: as the app sees it, that IP fits
+// in no body.
+func halveAt(p batchPart) (int, error) {
+	mid, best := p.rows/2, -1
+	prevIP, prevEvent := "", false
+	err := rowStarts(p.body, func(k int, row []byte) {
+		ip, event := eventIP(row)
+		if k > 0 && !(event && prevEvent && ip == prevIP) && (best < 0 || abs(k-mid) < abs(best-mid)) {
+			best = k
+		}
+		prevIP, prevEvent = ip, event
+	})
+	if best < 0 {
+		best = mid
+	}
+	return best, err
+}
+
+var eventRowPrefix, clientIPKey = []byte(`{"_type":"request_event"`), []byte(`"client_ip":"`)
+
+// eventIP reads a request event row's client IP from the row's start.
+func eventIP(row []byte) (string, bool) {
+	if !bytes.HasPrefix(row, eventRowPrefix) {
+		return "", false
+	}
+	i := bytes.Index(row, clientIPKey)
+	if i < 0 {
+		return "", true
+	}
+	v := row[i+len(clientIPKey):]
+	if j := bytes.IndexByte(v, '"'); j >= 0 {
+		v = v[:j]
+	}
+	return string(v), true
+}
+
+func abs(n int) int { return max(n, -n) }
+
+// rowStarts calls f with each row's index and its first bytes (up to 64
+// KiB, enough for a request event's client IP).
+func rowStarts(body []byte, f func(k int, start []byte)) error {
+	zr, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	br := bufio.NewReaderSize(zr, 64<<10)
+	for k, lineStart := 0, true; ; {
+		chunk, err := br.ReadSlice('\n')
+		if lineStart && len(chunk) > 0 {
+			f(k, chunk)
+			k++
+		}
+		lineStart = err != bufio.ErrBufferFull
+		switch {
+		case err == io.EOF:
+			return nil
+		case err != nil && err != bufio.ErrBufferFull:
+			return err
+		}
+	}
+}
+
+// halve splits a split part after its first at rows into two bodies, the
+// first shipped first. Each half's health rows, challenge minutes and loss
+// rows are read back from its own rows.
+func halve(p batchPart, at int) ([2]batchPart, error) {
+	out := [2]batchPart{{split: true}, {split: true}}
 	zr, err := gzip.NewReader(bytes.NewReader(p.body))
 	if err != nil {
 		return out, err
@@ -300,7 +374,7 @@ func halve(p batchPart) ([2]batchPart, error) {
 			return out, err
 		}
 		out[i].rows++
-		if i == 0 && out[0].rows == p.rows/2 {
+		if i == 0 && out[0].rows == at {
 			if err := gz.Close(); err != nil {
 				return out, err
 			}
@@ -314,7 +388,6 @@ func halve(p batchPart) ([2]batchPart, error) {
 	for k := range out {
 		out[k].body = bufs[k].Bytes()
 	}
-	out[0], out[1] = out[1], out[0]
 	return out, nil
 }
 

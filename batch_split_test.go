@@ -96,8 +96,8 @@ func TestPartWriterRawLimitExactBoundary(t *testing.T) {
 	}
 	require.Len(t, write(row, row, row), 1, "exactly at the limit stays one part")
 	parts := write(row, row, row, row)
-	require.Equal(t, []int{1, 3}, rowCounts(parts), "one byte over cuts; last part first")
-	require.Len(t, inflate(t, parts[1].body), 3*len(row))
+	require.Equal(t, []int{3, 1}, rowCounts(parts), "one byte over cuts; parts in order")
+	require.Len(t, inflate(t, parts[0].body), 3*len(row))
 	// A row over the limit goes alone; the rows around it are not held back.
 	require.Equal(t, []int{1, 5, 1}, rowCounts(write(row, bytes.Repeat(row, 5), row)))
 }
@@ -118,7 +118,7 @@ func TestPartWriterGzipLimit(t *testing.T) {
 	total := 0
 	for i, p := range parts {
 		require.LessOrEqual(t, len(p.body), lim, "part %d", i)
-		if i > 0 { // the first part shipped is the encoder's remainder
+		if i < len(parts)-1 { // the last part is the encoder's remainder
 			require.Greater(t, len(p.body), lim-gzipSlack-2*4096, "part %d", i)
 		}
 		total += p.rows
@@ -134,11 +134,16 @@ func TestHalveSplitsAtTheMiddleRow(t *testing.T) {
 		_, _ = io.WriteString(gz, r+"\n")
 	}
 	require.NoError(t, gz.Close())
-	halves, err := halve(batchPart{body: buf.Bytes(), rows: 5})
+	p := batchPart{body: buf.Bytes(), rows: 5, split: true}
+	at, err := halveAt(p)
 	require.NoError(t, err)
-	require.Equal(t, "c\nd\ne\n", string(inflate(t, halves[0].body)), "the later half ships first")
-	require.Equal(t, "a\n"+long+"\n", string(inflate(t, halves[1].body)))
-	require.Equal(t, []int{3, 2}, []int{halves[0].rows, halves[1].rows})
+	require.Equal(t, 2, at)
+	halves, err := halve(p, at)
+	require.NoError(t, err)
+	require.Equal(t, "a\n"+long+"\n", string(inflate(t, halves[0].body)), "the first half ships first")
+	require.Equal(t, "c\nd\ne\n", string(inflate(t, halves[1].body)))
+	require.Equal(t, []int{2, 3}, []int{halves[0].rows, halves[1].rows})
+	require.True(t, halves[0].split && halves[1].split)
 }
 
 // The first, unsplit encode stops as soon as the body is past either limit.
@@ -248,7 +253,7 @@ func TestHalveNotesEachHalfsOwnRows(t *testing.T) {
 	require.ElementsMatch(t, whole.minutes, read.minutes)
 	require.ElementsMatch(t, whole.losses, read.losses)
 
-	halves, err := halve(whole)
+	halves, err := halve(whole, whole.rows/2)
 	require.NoError(t, err)
 	sum := map[challengeLossKey]uint64{}
 	for _, h := range halves {
@@ -264,7 +269,7 @@ func TestHalveNotesEachHalfsOwnRows(t *testing.T) {
 	whole.fail()
 	require.Equal(t, lossSnapshot(), sum, "the halves hold what the part held")
 	require.Equal(t, 30, halves[0].health+halves[1].health)
-	require.Equal(t, 30, halves[0].health, "the health rows are in the later half")
+	require.Equal(t, 30, halves[1].health, "main's order: the health rows are in the later half")
 }
 
 const splitFlushRows = 900 + 300 + 1 + 50
@@ -283,7 +288,9 @@ func splitFlush(t *testing.T, a *StatsApp) {
 	recordHealthKeys(a, 0, 50)
 }
 
-func TestSplitFlushShipsEvidenceFirst(t *testing.T) {
+// A split flush ships in order: health, then what speaks for a visitor
+// (challenge rows), then request events and other evidence, totals last.
+func TestSplitFlushShipsPassesFirst(t *testing.T) {
 	domainHealthBudgetGuard(t)
 	f := newLimitIngest(t, appMaxBody, appMaxRaw)
 	a := floodApp(t, f.srv.URL)
@@ -293,18 +300,31 @@ func TestSplitFlushShipsEvidenceFirst(t *testing.T) {
 	require.Equal(t, splitFlushRows, f.rowsOnce(t))
 	bodies := f.bodies()
 	require.Greater(t, len(bodies), 4)
-	require.Positive(t, bodies[0].types["domain_health"], "health and the encoder's tail ship first")
-	lastEvidence, firstCounter := -1, len(bodies)
+	require.Positive(t, bodies[0].types["domain_health"], "health ships first")
+	requireShipOrder(t, bodies)
+	require.Positive(t, bodies[len(bodies)-1].types["counter"])
+}
+
+// requireShipOrder checks no body holds a challenge row after one that held
+// request events or detections, and no body holds evidence after one that
+// held counters.
+func requireShipOrder(t *testing.T, bodies []limitBody) {
+	t.Helper()
+	firstEvidence, lastPass, lastEvidence, firstCounter := len(bodies), -1, -1, len(bodies)
 	for i, b := range bodies {
-		if b.types["request_event"] > 0 || b.types["challenge_attempt"] > 0 {
+		if b.types["challenge_attempt"] > 0 {
+			lastPass = i
+		}
+		if b.types["request_event"]+b.types["coraza_detection"] > 0 {
+			firstEvidence = min(firstEvidence, i)
 			lastEvidence = i
 		}
-		if b.types["counter"] > 0 && i < firstCounter {
-			firstCounter = i
+		if b.types["counter"] > 0 {
+			firstCounter = min(firstCounter, i)
 		}
 	}
+	require.LessOrEqual(t, lastPass, firstEvidence, "challenge rows ship before evidence")
 	require.LessOrEqual(t, lastEvidence, firstCounter, "evidence ships before counters")
-	require.Positive(t, bodies[len(bodies)-1].types["counter"])
 }
 
 // A 503 on a part in the middle is retried; nothing else is resent.
@@ -343,8 +363,7 @@ func TestSplitFlushExhaustedPartDropsTheRest(t *testing.T) {
 	require.Positive(t, delivered)
 	require.EqualValues(t, splitFlushRows-delivered, a.Dropped())
 	require.Equal(t, 2, f.posts)
-	require.Equal(t, map[challengeLossKey]uint64{{ps: 9730000, minute: 29_000_000}: 1}, lossSnapshot(),
-		"the lost challenge row marks its minute")
+	require.Empty(t, lossSnapshot(), "the challenge row ships in the first part, which arrived")
 }
 
 // Stop while a part is in flight: the parts left are requeued and ship
@@ -375,6 +394,7 @@ func TestSplitFlushStopHalfwayRequeuesTheRest(t *testing.T) {
 	<-entered
 	a.tickCancel()
 	a.beginShutdownShipping()
+	a.finalQueued()
 	close(release)
 	select {
 	case <-a.shipDone:
@@ -472,7 +492,8 @@ func refuseUnless(kind string) func([]byte) int {
 // health rows keeps the health lease for the half that holds them.
 func TestLostHalfWithoutHealthKeepsTheLease(t *testing.T) {
 	domainHealthBudgetGuard(t)
-	f := newLimitIngest(t, 2<<10, appMaxRaw)
+	smallParts(t, 64<<10)
+	f := newLimitIngest(t, 1<<10, appMaxRaw)
 	f.fits = refuseUnless("domain_health")
 	a := floodApp(t, f.srv.URL)
 	for i := 1; i <= 900; i++ {
@@ -492,9 +513,10 @@ func TestLostHalfWithoutHealthKeepsTheLease(t *testing.T) {
 }
 
 // A lost half returns only its own challenge carry: the half holding the
-// challenge rows arrived, so nothing goes back to the loss map.
+// challenge rows arrived first, so nothing goes back to the loss map.
 func TestLostHalfReturnsOnlyItsChallengeCarry(t *testing.T) {
-	f := newLimitIngest(t, 64<<10, appMaxRaw)
+	smallParts(t, 256<<10)
+	f := newLimitIngest(t, 32<<10, appMaxRaw)
 	f.fits = refuseUnless("challenge_attempt")
 	a := floodApp(t, f.srv.URL)
 	challengeFlush(t, a, 10)
@@ -514,6 +536,7 @@ func TestLostFlushChallengeCarryLeavesPageOutcomesOut(t *testing.T) {
 	}
 	for name, first := range map[string]int{"whole": 400, "halved": 413} {
 		t.Run(name, func(t *testing.T) {
+			smallParts(t, 1<<10)
 			f := newLimitIngest(t, appMaxBody, appMaxRaw)
 			f.status = func(n int, _ *http.Request) int {
 				if n == 1 {
@@ -524,60 +547,65 @@ func TestLostFlushChallengeCarryLeavesPageOutcomesOut(t *testing.T) {
 			a := floodApp(t, f.srv.URL)
 			challengeFlush(t, a, 10)
 			a.flushBatch(0, false)
-			require.Equal(t, first == 413, f.posts > 1)
+			require.Equal(t, first == 413, f.posts > 1, "a 413 halves, a 400 drops the rest")
 			require.Equal(t, want, lossSnapshot())
 		})
 	}
 }
 
-// Planned parts: a lost part returns exactly the minutes and loss rows of
-// its own rows, whichever minutes other parts delivered.
+// A lost part returns exactly the minutes and loss rows of its own rows
+// and of the parts after it, which go with it; what arrived returns none.
 func TestLostPartReturnsExactlyItsChallengeRows(t *testing.T) {
 	smallParts(t, 16<<10)
 	f := newLimitIngest(t, appMaxBody, appMaxRaw)
-	want := map[challengeLossKey]uint64{}
+	arrived := map[challengeLossKey]uint64{}
 	n := 0
 	f.fits = func(raw []byte) int {
 		if !bytes.Contains(raw, []byte(`"_type":"challenge_`)) {
 			return 0
 		}
-		if n++; n%2 == 0 {
-			bodyLoss(t, raw, want)
+		if n++; n == 2 {
 			return 400
 		}
+		bodyLoss(t, raw, arrived)
 		return 0
 	}
 	a := floodApp(t, f.srv.URL)
 	challengeFlush(t, a, 600)
 	a.flushBatch(0, false)
-	require.GreaterOrEqual(t, n, 4)
-	require.NotEmpty(t, want)
+	require.Equal(t, 2, n, "nothing is sent after the lost part")
+	want := map[challengeLossKey]uint64{}
+	for m, c := range map[uint32]uint64{28_999_990: 2, 28_999_991: 1, 29_000_000: 240, 29_000_001: 240} {
+		k := challengeLossKey{ps: 9730000, minute: m}
+		if c > arrived[k] {
+			want[k] = c - arrived[k]
+		}
+	}
+	require.NotEmpty(t, arrived)
 	require.Equal(t, want, lossSnapshot())
 }
 
-// The 413 path ships the later half first, as planned parts do: evidence
-// before counters.
-func TestHalvesShipEvidenceFirst(t *testing.T) {
-	f := newLimitIngest(t, 64<<10, appMaxRaw)
+// Halves after a 413 keep the ship order and never cut an IP that fits.
+func TestHalvesKeepTheShipOrder(t *testing.T) {
+	smallParts(t, 256<<10)
+	f := newLimitIngest(t, 24<<10, appMaxRaw)
+	f.keep = true
 	a := floodApp(t, f.srv.URL)
 	for i := 1; i <= 900; i++ {
 		a.Record(Key{VhostID: uint32(i), Status: 200, Method: "GET"}, CounterDelta{BytesIn: 1})
 	}
-	recordWireFlood(a, 300)
+	challengeFlush(t, a, 300)
+	rng := rand.New(rand.NewSource(4))
+	for _, r := range ipRows(rng, 60, 5, 200) {
+		a.RecordRequestEvent(r)
+	}
 	a.flushBatch(0, false)
 	require.Positive(t, f.refused)
-	bodies := f.bodies()
-	lastEvidence, firstCounter := -1, len(bodies)
-	for i, b := range bodies {
-		if b.types["request_event"] > 0 {
-			lastEvidence = i
-		}
-		if b.types["counter"] > 0 && i < firstCounter {
-			firstCounter = i
-		}
+	require.Zero(t, a.Dropped())
+	requireShipOrder(t, f.bodies())
+	for ip, in := range eventsByIP(t, f.raws()) {
+		require.Len(t, in, 1, "ip %s is in more than one body", ip)
 	}
-	require.Positive(t, bodies[0].types["request_event"])
-	require.LessOrEqual(t, lastEvidence, firstCounter)
 }
 
 // The parts of a flush share one retry budget: a part that used the
@@ -866,7 +894,7 @@ func TestHeldGroupIsNeverCut(t *testing.T) {
 	parts, err := w.finish()
 	require.NoError(t, err)
 	require.Len(t, parts, 2)
-	require.Equal(t, 4, parts[1].rows, "the first part, shipped last")
+	require.Equal(t, 4, parts[0].rows, "the held group stays in the first part")
 }
 
 // Parts waiting to ship are charged to the memory governor until settled.
@@ -881,9 +909,13 @@ func TestHeldPartsAreChargedToTheGovernor(t *testing.T) {
 			second.Store(a.memGov.bufferBytes.Load())
 		}
 	}
-	j := a.newAppShipJob([]batchPart{{body: gzipRows(t, "a"), rows: 1}, {body: gzipRows(t, "bb"), rows: 1}}, 0, nil)
-	last := int64(len(j.parts[1].body))
-	require.Equal(t, base+int64(len(j.parts[0].body))+last, a.memGov.bufferBytes.Load())
+	// The second body sits in a buffer four times its size: what it holds
+	// is charged, not what it sends.
+	small := gzipRows(t, "bb")
+	held := append(make([]byte, 0, 4*len(small)), small...)
+	j := a.newAppShipJob([]batchPart{{body: gzipRows(t, "a"), rows: 1}, {body: held, rows: 1}}, 0, nil)
+	last := int64(cap(held))
+	require.Equal(t, base+int64(cap(j.parts[0].body))+last, a.memGov.bufferBytes.Load())
 	require.NoError(t, a.shipParts(context.Background(), context.Background(), j))
 	require.Equal(t, base+last, second.Load(), "a shipped part is no longer charged")
 	require.Equal(t, base, a.memGov.bufferBytes.Load())
@@ -929,11 +961,12 @@ func TestShutdownSplitFlushCountsOneOutcome(t *testing.T) {
 
 // An ingest that refuses every body as too large ends after maxHalvings.
 func TestPersistent413IsBounded(t *testing.T) {
+	smallParts(t, 16<<10)
 	f := newLimitIngest(t, 2<<10, appMaxRaw)
 	a := floodApp(t, f.srv.URL)
 	recordWireFlood(a, 500)
 	a.flushBatch(0, false)
-	require.LessOrEqual(t, f.posts, 1+2*maxHalvings)
+	require.LessOrEqual(t, f.posts-len(f.bodies()), 1+2*maxHalvings, "refused POSTs")
 	require.EqualValues(t, 500-f.rowsOnce(t), a.Dropped())
 	require.Positive(t, a.Dropped())
 }

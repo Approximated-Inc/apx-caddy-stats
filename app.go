@@ -1617,9 +1617,10 @@ func (a *StatsApp) flushLoop() {
 			parts, _, health, ok := a.drainAndEncodeParts(false)
 			if ok {
 				j := a.newAppShipJob(parts, a.cfg.shutdownMaxRetries, health)
-				j.shutdown = true
+				j.shutdown, j.final = true, true
 				a.enqueueShip(j)
 			}
+			a.finalQueued()
 			a.shipQ.close()
 			return
 		}
@@ -1837,12 +1838,15 @@ func (a *StatsApp) shipWithRetryN(ctx context.Context, body []byte, maxRetries i
 // sleeps, further attempts) as soon as wait is done, letting an in-flight
 // attempt finish. Cancelling a POST the ingest has already read would make
 // the retry double the batch. Each retry takes one from *retries, which the
-// parts of a flush share. mayStart, when set, is asked before each attempt:
-// no means errFlushBudget, and nothing in flight is cut.
+// parts of a flush share. mayStart, when set, is asked before each attempt
+// and backoff: no means errFlushBudget, and nothing in flight is cut.
 func (a *StatsApp) shipWithRetryWait(ctx, wait context.Context, body []byte, retries *int, mayStart func(time.Time) bool) error {
 	var lastErr error
 	for attempt := 0; attempt == 0 || *retries > 0; attempt++ {
 		if attempt > 0 {
+			if mayStart != nil && !mayStart(time.Now().Add(backoff(attempt))) {
+				return errFlushBudget // no sleep past the flush's time
+			}
 			*retries--
 			t := time.NewTimer(backoff(attempt))
 			select {
@@ -1993,121 +1997,184 @@ func encodeBatchSplit(parts batchParts, proxyServerID uint32, flushTs uint32, sn
 }
 
 func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows []requestEventRow, blockSnapshots ...map[l4BlockKey]uint64) ([]batchPart, error) {
-	for k, c := range snap {
-		if err := encodeRow(gz, proxyServerID, k, c); err != nil {
-			return nil, err
+	split := gz.cut.raw > 0
+	counters := func() error {
+		for k, c := range snap {
+			if err := encodeRow(gz, proxyServerID, k, c); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
-	for uk, set := range uniqSnap {
-		if err := encodeUniquesRow(gz, proxyServerID, uk, set); err != nil {
-			return nil, err
+	uniques := func() error {
+		for uk, set := range uniqSnap {
+			if err := encodeUniquesRow(gz, proxyServerID, uk, set); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
-	for k, c := range l4SniSnap {
-		if err := encodeL4SniRow(gz, proxyServerID, k, c); err != nil {
-			return nil, err
+	l4 := func() error {
+		for k, c := range l4SniSnap {
+			if err := encodeL4SniRow(gz, proxyServerID, k, c); err != nil {
+				return err
+			}
 		}
+		for _, r := range ipSnap.topkRows {
+			if err := encodeL4IpTopkRow(gz, proxyServerID, flushTs, r.IP, r.Count); err != nil {
+				return err
+			}
+		}
+		for ip := range ipSnap.sampled {
+			if err := encodeL4IpUniquesRawRow(gz, proxyServerID, flushTs, ip); err != nil {
+				return err
+			}
+		}
+		for k, count := range ipSnap.prefix {
+			prefix, prefixLen, ok := splitPrefixKey(k)
+			if !ok {
+				continue
+			}
+			if err := encodeL4IpPrefixRow(gz, proxyServerID, flushTs, prefix, prefixLen, count); err != nil {
+				return err
+			}
+		}
+		for k, count := range ipSnap.ipSni {
+			ip, sni, outcome, ok := splitIpSniKey(k)
+			if !ok {
+				continue
+			}
+			if err := encodeL4IpSniRow(gz, proxyServerID, flushTs, ip, sni, outcome, count); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	for _, r := range ipSnap.topkRows {
-		if err := encodeL4IpTopkRow(gz, proxyServerID, flushTs, r.IP, r.Count); err != nil {
-			return nil, err
+	fingerprints := func() error {
+		for k, c := range fpSnap {
+			// Each fingerprint key carries its own TsUnixMin (record-time
+			// minute); pass it, not flushTs, so minute-boundary connections
+			// bucket correctly.
+			if err := encodeL4FingerprintRow(gz, proxyServerID, k.TsUnixMin, k.JA3, k.JA4, k.Outcome, c.ConnectionCount); err != nil {
+				return err
+			}
 		}
+		for k, c := range fpIpSnap {
+			if err := encodeL4FingerprintIpRow(gz, proxyServerID, k.TsUnixMin, k.JA4, k.IP, c.ConnectionCount); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	for ip := range ipSnap.sampled {
-		if err := encodeL4IpUniquesRawRow(gz, proxyServerID, flushTs, ip); err != nil {
-			return nil, err
+	coraza := func() error {
+		for i := range corazaSnap {
+			// Raw per-(request, rule) events — one row each, no aggregation.
+			if err := encodeCorazaDetectionRow(gz, corazaSnap[i], proxyServerID); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
-	for k, count := range ipSnap.prefix {
-		prefix, prefixLen, ok := splitPrefixKey(k)
-		if !ok {
-			continue
+	// A split flush writes solved passes before any other challenge row, so
+	// no part holds an IP's failures while a later one holds its pass.
+	challenges := func() error {
+		write := func(keep func(challengeAttemptKey) bool) error {
+			for k, count := range challengeSnap {
+				if !keep(k) {
+					continue
+				}
+				// Minute the outcome was recorded (k.tsMin), not the flush minute.
+				if err := encodeChallengeAttemptRow(gz, proxyServerID, k, count); err != nil {
+					return err
+				}
+				if !isChallengePageOutcome(k.outcome, k.source) {
+					gz.cur.minutes = addMinute(gz.cur.minutes, proxyServerID, k.tsMin, count)
+				}
+			}
+			return nil
 		}
-		if err := encodeL4IpPrefixRow(gz, proxyServerID, flushTs, prefix, prefixLen, count); err != nil {
-			return nil, err
+		passed := func(k challengeAttemptKey) bool { return strings.HasPrefix(k.outcome, "passed") }
+		if split {
+			if err := write(passed); err != nil {
+				return err
+			}
+			if err := write(func(k challengeAttemptKey) bool { return !passed(k) }); err != nil {
+				return err
+			}
+		} else if err := write(func(challengeAttemptKey) bool { return true }); err != nil {
+			return err
 		}
+		for _, e := range parts.challengeLoss {
+			if err := encodeChallengeLossRow(gz, e); err != nil {
+				return err
+			}
+			gz.cur.losses = append(gz.cur.losses, e)
+		}
+		return nil
 	}
-	for k, count := range ipSnap.ipSni {
-		ip, sni, outcome, ok := splitIpSniKey(k)
-		if !ok {
-			continue
+	edgeVerify := func() error {
+		for k, count := range edgeVerifySnap {
+			// Minute stamped at flush time (the key carries no ts) — same
+			// convention as the challenge-attempt track.
+			if err := encodeEdgeVerifyAttemptRow(gz, proxyServerID, flushTs, k, count); err != nil {
+				return err
+			}
 		}
-		if err := encodeL4IpSniRow(gz, proxyServerID, flushTs, ip, sni, outcome, count); err != nil {
-			return nil, err
-		}
+		return nil
 	}
-	for k, c := range fpSnap {
-		// Each fingerprint key carries its own TsUnixMin (record-time
-		// minute); pass it, not flushTs, so minute-boundary connections
-		// bucket correctly.
-		if err := encodeL4FingerprintRow(gz, proxyServerID, k.TsUnixMin, k.JA3, k.JA4, k.Outcome, c.ConnectionCount); err != nil {
-			return nil, err
+	events := func() error {
+		if split {
+			return gz.writeEventsByIP(proxyServerID, reqEventRows)
 		}
-	}
-	for k, c := range fpIpSnap {
-		if err := encodeL4FingerprintIpRow(gz, proxyServerID, k.TsUnixMin, k.JA4, k.IP, c.ConnectionCount); err != nil {
-			return nil, err
-		}
-	}
-	for i := range corazaSnap {
-		// Raw per-(request, rule) events — one row each, no aggregation.
-		if err := encodeCorazaDetectionRow(gz, corazaSnap[i], proxyServerID); err != nil {
-			return nil, err
-		}
-	}
-	for k, count := range challengeSnap {
-		// Minute the outcome was recorded (k.tsMin), not the flush minute.
-		if err := encodeChallengeAttemptRow(gz, proxyServerID, k, count); err != nil {
-			return nil, err
-		}
-		if !isChallengePageOutcome(k.outcome, k.source) {
-			gz.cur.minutes = addMinute(gz.cur.minutes, proxyServerID, k.tsMin, count)
-		}
-	}
-	for _, e := range parts.challengeLoss {
-		if err := encodeChallengeLossRow(gz, e); err != nil {
-			return nil, err
-		}
-		gz.cur.losses = append(gz.cur.losses, e)
-	}
-	for k, count := range edgeVerifySnap {
-		// Minute stamped at flush time (the key carries no ts) — same
-		// convention as the challenge-attempt track.
-		if err := encodeEdgeVerifyAttemptRow(gz, proxyServerID, flushTs, k, count); err != nil {
-			return nil, err
-		}
-	}
-	if gz.cut.raw > 0 {
-		if err := gz.writeEventsByIP(proxyServerID, reqEventRows); err != nil {
-			return nil, err
-		}
-	} else {
 		for _, row := range reqEventRows {
 			if err := encodeRequestEventRow(gz, proxyServerID, row); err != nil {
-				return nil, err
+				return err
 			}
 		}
+		return nil
 	}
-	for _, blocks := range blockSnapshots {
-		for key, count := range blocks {
-			if err := encodeL4BlockRow(gz, proxyServerID, key, count); err != nil {
-				return nil, err
+	blocks := func() error {
+		for _, blocks := range blockSnapshots {
+			for key, count := range blocks {
+				if err := encodeL4BlockRow(gz, proxyServerID, key, count); err != nil {
+					return err
+				}
 			}
 		}
+		return nil
 	}
-	for _, m := range parts.nodeStates {
-		if err := encodeNodeStateRow(gz, proxyServerID, parts.machineID, m); err != nil {
+	nodeStates := func() error {
+		for _, m := range parts.nodeStates {
+			if err := encodeNodeStateRow(gz, proxyServerID, parts.machineID, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	health := func() error {
+		if parts.domainHealth == nil {
+			return nil
+		}
+		parts.domainHealth.encodedRows = 0 // this encode's rows only
+		if err := parts.domainHealth.writeTo(gz); err != nil {
+			return err
+		}
+		gz.cur.health += parts.domainHealth.encodedRows
+		return nil
+	}
+	// Main's order for one body. A split flush ships its parts in the order
+	// written: what speaks for a visitor (challenge passes, then the other
+	// challenge rows) before anything that could speak against one, and
+	// totals last. A lost part drops the parts after it, so no IP's errors
+	// or detections arrive without its passes.
+	order := []func() error{counters, uniques, l4, fingerprints, coraza, challenges, edgeVerify, events, blocks, nodeStates, health}
+	if split {
+		order = []func() error{health, nodeStates, blocks, challenges, edgeVerify, events, coraza, fingerprints, l4, uniques, counters}
+	}
+	for _, f := range order {
+		if err := f(); err != nil {
 			return nil, err
 		}
-	}
-	if parts.domainHealth != nil {
-		parts.domainHealth.encodedRows = 0 // this encode's rows only
-	}
-	if err := parts.domainHealth.writeTo(gz); err != nil {
-		return nil, err
-	}
-	if parts.domainHealth != nil {
-		gz.cur.health += parts.domainHealth.encodedRows
 	}
 	return gz.finish()
 }
