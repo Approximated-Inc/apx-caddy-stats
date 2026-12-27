@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
@@ -21,7 +22,13 @@ func requireMarked(t *testing.T, rows []requestEventRow, want, wantOK uint32) {
 	t.Helper()
 	require.NotEmpty(t, rows)
 	for i, r := range rows {
-		require.Equal(t, [2]uint32{want, wantOK}, [2]uint32{r.WindowRefused, r.RefusedOK}, "row %d", i)
+		if want == 0 {
+			require.Nil(t, r.Window, "row %d", i)
+			continue
+		}
+		require.NotNil(t, r.Window, "row %d", i)
+		require.Equal(t, [3]uint32{want, wantOK, uint32(len(rows))}, [3]uint32{r.Window.Refused, r.Window.RefusedOK, r.Window.Kept}, "row %d", i)
+		require.Equal(t, *rows[0].Window, *r.Window)
 	}
 }
 
@@ -82,15 +89,93 @@ func TestEveryRefusalReasonMarksItsWindow(t *testing.T) {
 
 // One refused row is enough, and only a 4xx is left out of the second count.
 func TestOneRefusalMarks(t *testing.T) {
-	for status, ok := range map[uint16]uint32{200: 1, 301: 1, 399: 1, 400: 0, 499: 0, 500: 1, 0: 1} {
+	refuse := func(row requestEventRow, ok uint32) {
 		r := newRequestEventRecorderV2(3, 1000, nil)
 		for range 4 {
-			r.record(requestEventRow{V2: true, Disposition: dispServed, Status: status})
+			r.record(row)
 		}
 		rows, _ := r.drain()
 		require.Len(t, rows, 3)
 		requireMarked(t, rows, 1, ok)
 	}
+	for status, ok := range map[uint16]uint32{200: 1, 301: 1, 399: 1, 400: 0, 499: 0, 500: 1, 0: 1} {
+		refuse(requestEventRow{V2: true, Disposition: dispServed, Status: status}, ok)
+	}
+	// Nor is a row the app's error share leaves out: no challenge page or
+	// block is a success of the origin.
+	for disp, ok := range map[string]uint32{dispServed: 1, dispChallengePassedPrior: 1, dispChallengeIssued: 0, dispChallengePassed: 0, dispChallengeFailed: 0, dispWafBlocked: 0, dispRateLimited: 0} {
+		refuse(requestEventRow{V2: true, Disposition: disp, Status: 200}, ok)
+	}
+	refuse(requestEventRow{V2: true, Disposition: dispServed, Status: 200, DefenseExempt: true}, 0)
+	refuse(requestEventRow{V2: true, Disposition: dispServed, Status: 200, FrontProxy: "cloudflare"}, 0)
+}
+
+// A machine over its memory ceiling from a window's start to its end still
+// keeps one row, or nothing would say what it refused.
+func TestRefusedWindowKeepsItsFirstRow(t *testing.T) {
+	rss := uint64(0)
+	g := newMemGovernor(1<<30, func() (uint64, bool) { return rss, true }, nil)
+	rss = g.rssCeiling + 1
+	g.refreshRSS()
+	r := newRequestEventRecorderV2(1000, 1000, g)
+	for range 3 {
+		for range 40 {
+			r.record(requestEventRow{V2: true, Disposition: dispServed, Status: 200})
+		}
+		rows, overflow := r.drain()
+		require.Len(t, rows, 1)
+		require.Positive(t, overflow)
+		// Those between it and the first refusal are in its own weight.
+		requireMarked(t, rows, 40-uint32(rows[0].SampleRate), 40-uint32(rows[0].SampleRate))
+		require.Zero(t, g.bufferBytes.Load())
+	}
+	r.drain()
+	require.Zero(t, g.bufferBytes.Load())
+}
+
+// A window runs from one drain to the next, and shares its id with no other,
+// not even one of another recorder at the same time.
+func TestWindowsHaveTheirOwnIDAndBounds(t *testing.T) {
+	now := int64(1000)
+	clock := func() int64 { return now }
+	ids := map[uint64]bool{}
+	recorders := []*requestEventRecorder{newRequestEventRecorderV2(1, 1000, nil), newRequestEventRecorderV2(1, 1000, nil)}
+	for _, r := range recorders {
+		r.nowMs, r.startMs = clock, now
+	}
+	flush := func(n int, start, end int64) {
+		t.Helper()
+		for _, r := range recorders {
+			for range n {
+				r.record(requestEventRow{V2: true, Disposition: dispServed})
+			}
+			rows, _ := r.drain()
+			if n > 1 {
+				require.Equal(t, [2]int64{start, end}, [2]int64{rows[0].Window.StartMs, rows[0].Window.EndMs})
+				require.False(t, ids[rows[0].Window.ID])
+				ids[rows[0].Window.ID] = true
+			}
+		}
+	}
+	now = 31_000
+	flush(3, 1000, 31_000)
+	now = 40_000
+	flush(3, 31_000, 40_000)
+	now = 70_000
+	flush(1, 0, 0) // nothing refused, and the next one starts here
+	now = 100_000
+	flush(3, 70_000, 100_000)
+	now = 90_000 // the clock stepped back
+	flush(3, 100_000, 100_000)
+	require.Len(t, ids, 8)
+
+	before := time.Now().UnixMilli()
+	r := newRequestEventRecorder(1, 0, nil)
+	r.record(requestEventRow{})
+	r.record(requestEventRow{})
+	rows, _ := r.drain()
+	require.GreaterOrEqual(t, rows[0].Window.StartMs, before)
+	require.LessOrEqual(t, rows[0].Window.EndMs, time.Now().UnixMilli())
 }
 
 // Counts past the field's range stay at its largest value.
@@ -166,30 +251,23 @@ func encodeOne(t *testing.T, row requestEventRow) string {
 	return b.String()
 }
 
-// The mark is the last field of the row, absent when nothing was refused,
-// and costs no memory per row: it sits in the struct's padding.
+// The mark is the last fields of the row, absent when nothing was refused.
 func TestWindowRefusedWireAndSize(t *testing.T) {
 	row := floodRow(1, 2, rand.New(rand.NewSource(1)), "ua")
 	plain := encodeOne(t, row)
 	require.NotContains(t, plain, "window_refused")
-	row.WindowRefused = 4294967295
-	row.RefusedOK = 7
+	row.Window = &refusedWindow{ID: 18446744073709551615, StartMs: 1767225600000, EndMs: 1767225630000, Kept: 5, Refused: 4294967295, RefusedOK: 7}
+	const mark = `,"window_id":18446744073709551615,"window_start_ms":1767225600000,"window_end_ms":1767225630000,"window_kept":5,"window_refused":4294967295,"window_refused_ok":`
 	marked := encodeOne(t, row)
-	const mark = `,"window_refused":4294967295,"window_refused_ok":7}` + "\n"
-	require.Equal(t, plain[:len(plain)-len("}\n")]+mark, marked)
+	require.Equal(t, plain[:len(plain)-len("}\n")]+mark+"7}\n", marked)
 	require.True(t, json.Valid([]byte(marked)))
 	// Whatever else the row says. A zero second count is sent: absent would
 	// read as unknown.
-	row.DefenseExempt, row.TestRequest, row.RefusedOK = true, true, 0
-	require.True(t, strings.HasSuffix(encodeOne(t, row), `,"window_refused":4294967295,"window_refused_ok":0}`+"\n"))
+	row.DefenseExempt, row.TestRequest, row.Window.RefusedOK = true, true, 0
+	require.True(t, strings.HasSuffix(encodeOne(t, row), mark+"0}\n"))
 	row.V2 = false
-	require.True(t, strings.HasSuffix(encodeOne(t, row), `,"window_refused":4294967295,"window_refused_ok":0}`+"\n"))
-
-	require.Zero(t, unsafe.Sizeof(row)%8)
-	require.EqualValues(t, 4, unsafe.Offsetof(row.TsUnixMs)-unsafe.Offsetof(row.WindowRefused))
-	require.Less(t, unsafe.Offsetof(row.WindowRefused)-unsafe.Offsetof(row.TestRequest), uintptr(8), "the mark left the padding")
-	require.Less(t, unsafe.Offsetof(row.RefusedOK)-unsafe.Offsetof(row.Status), uintptr(8), "the second count left the padding")
-	require.EqualValues(t, 8, unsafe.Offsetof(row.HTTPVersion)-unsafe.Offsetof(row.Status))
+	require.True(t, strings.HasSuffix(encodeOne(t, row), mark+"0}\n"))
+	require.EqualValues(t, 304, unsafe.Sizeof(row), "one word more than before the mark")
 }
 
 // Every part of a split flush, and every half of a part refused with 413,
@@ -210,24 +288,32 @@ func TestMarkSurvivesSplitAndHalving(t *testing.T) {
 	require.NoError(t, shipFlush(t, a))
 	require.Greater(t, counterValue(metricSplitBodies), halved, "precondition: a part was halved")
 	require.Greater(t, len(f.raws()), 4)
-	require.Equal(t, 400, requireShippedMarks(t, f.raws(), 50))
+	rows := requireShippedMarks(t, f.raws(), 50)
+	require.Equal(t, 400, rows)
 }
 
 func requireShippedMarks(t *testing.T, raws [][]byte, want int) (rows int) {
 	t.Helper()
+	ids := map[uint64]bool{}
+	kept := 0
 	for _, raw := range raws {
 		for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
 			var r struct {
 				Type    string `json:"_type"`
 				Refused int    `json:"window_refused"`
+				Kept    int    `json:"window_kept"`
+				ID      uint64 `json:"window_id"`
 			}
 			require.NoError(t, json.Unmarshal(line, &r))
 			if r.Type == "request_event" {
 				rows++
 				require.Equal(t, want, r.Refused)
+				ids[r.ID], kept = true, r.Kept
 			}
 		}
 	}
+	require.Len(t, ids, 1)
+	require.Equal(t, rows, kept)
 	return rows
 }
 
@@ -288,6 +374,8 @@ func refusedFlood(t *testing.T) (bodies [][]byte, overflow uint64) {
 		status       uint16
 	}
 	base, seq := int64(floodTsMs), 0
+	a.requestEvents.startMs = base
+	a.requestEvents.nowMs = func() int64 { return base + window }
 	flush := func(evs []ev) {
 		slices.SortStableFunc(evs, func(x, y ev) int { return x.ms - y.ms })
 		for _, e := range evs {
@@ -373,6 +461,9 @@ func TestRefusedFloodMarksOnlyItsWindow(t *testing.T) {
 				Status    int    `json:"status"`
 				Refused   uint64 `json:"window_refused"`
 				RefusedOK uint64 `json:"window_refused_ok"`
+				StartMs   int64  `json:"window_start_ms"`
+				EndMs     int64  `json:"window_end_ms"`
+				Kept      int    `json:"window_kept"`
 			}
 			require.NoError(t, json.Unmarshal(line, &r))
 			if r.Type != "request_event" {
@@ -381,6 +472,7 @@ func TestRefusedFloodMarksOnlyItsWindow(t *testing.T) {
 			if w == 10 {
 				require.Equal(t, overflow, r.Refused)
 				require.Equal(t, overflow-6, r.RefusedOK) // six of the login flood's errors were refused
+				require.Equal(t, [3]int64{floodTsMs + 300_000, floodTsMs + 330_000, 5_200}, [3]int64{r.StartMs, r.EndMs, int64(r.Kept)})
 			} else {
 				require.Zero(t, r.Refused)
 			}

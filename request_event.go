@@ -23,7 +23,6 @@ type requestEventRow struct {
 	Path          string
 	PathBucket    string
 	Status        uint16
-	RefusedOK     uint32 // the part of WindowRefused not answered with a 4xx
 	HTTPVersion   string
 	UA            string
 	Origin        string
@@ -35,13 +34,10 @@ type requestEventRow struct {
 	// TestRequest marks an Abuse Monitor test request whose tag verified
 	// (visitor_tag.go). Emitted only when true, so other rows keep their bytes.
 	TestRequest bool
-	// WindowRefused is how many requests of this row's window have no event
-	// because the recorder refused some (row cap, memory share or memory
-	// ceiling), counted from the first refusal: the same on every row of the
-	// window, 0 when none. Stamped at drain and emitted only when set. The app
-	// takes it as the most a visitor of the window can be missing. Both counts
-	// sit in the struct's padding.
-	WindowRefused uint32
+	// Window describes the flush window of a row whose recorder refused some
+	// of the window's requests. Shared by every row of the window, stamped at
+	// drain, nil and not emitted when nothing was refused.
+	Window *refusedWindow
 
 	// --- mode_v2 fields (emitted only when V2 is true) ---
 	// TsUnixMs is epoch milliseconds (kept alongside TsUnixSec/`ts` for
@@ -63,6 +59,18 @@ type requestEventRow struct {
 	V2                    bool
 }
 
+// refusedWindow is one flush window with refused request events (row cap,
+// memory share or memory ceiling). The app takes Refused as the most a
+// visitor of the window can be missing.
+type refusedWindow struct {
+	ID        uint64 // random: no other flush, recorder or process shares it
+	StartMs   int64  // the drain before (or the recorder's start)
+	EndMs     int64  // this drain
+	Kept      uint32 // rows of the window, so the app can tell how many arrived
+	Refused   uint32 // requests from the first refusal on that have no row
+	RefusedOK uint32 // those of Refused that could be a success of the origin
+}
+
 // encodeRequestEventRow writes one NDJSON line for a raw request_event row.
 // Format (field order is part of the Phoenix contract):
 //
@@ -73,9 +81,9 @@ type requestEventRow struct {
 // legacy prefix byte-identical for non-v2 rows (old configs / old ingest).
 // Failed v2 rows additionally append upstream_failure_reason after request_id.
 //
-// Rows of a window with refused request events append window_refused and
-// window_refused_ok last, so the mark can't be lost while an event of its
-// window arrives.
+// Rows of a window with refused request events append the six window_*
+// fields last (refusedWindow), so the mark can't be lost while an event of
+// its window arrives.
 //
 // ts is second-precision RFC3339 (formatTsSec). String fields go through
 // writeString so arbitrary-byte values (path, ua) are JSON-escaped.
@@ -147,11 +155,19 @@ func encodeRequestEventRow(w io.Writer, ps uint32, row requestEventRow) error {
 	if row.TestRequest {
 		b.WriteString(`,"test_request":true`)
 	}
-	if row.WindowRefused > 0 {
+	if win := row.Window; win != nil {
 		b.WriteByte(',')
-		writeUint32(&b, "window_refused", row.WindowRefused)
+		writeUint64(&b, "window_id", win.ID)
 		b.WriteByte(',')
-		writeUint32(&b, "window_refused_ok", row.RefusedOK)
+		writeInt64(&b, "window_start_ms", win.StartMs)
+		b.WriteByte(',')
+		writeInt64(&b, "window_end_ms", win.EndMs)
+		b.WriteByte(',')
+		writeUint32(&b, "window_kept", win.Kept)
+		b.WriteByte(',')
+		writeUint32(&b, "window_refused", win.Refused)
+		b.WriteByte(',')
+		writeUint32(&b, "window_refused_ok", win.RefusedOK)
 	}
 	b.WriteString("}\n")
 	_, err := w.Write([]byte(b.String()))

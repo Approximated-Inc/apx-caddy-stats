@@ -2,7 +2,9 @@ package apxstats
 
 import (
 	"math"
+	"math/rand/v2"
 	"sync"
+	"time"
 )
 
 // requestEventRecorder accumulates raw request_event rows into a flat append
@@ -22,9 +24,10 @@ import (
 // Cap: once len(rows) reaches maxRows, kept rows are dropped and counted
 // in overflow. drain swaps out the rows and resets seen + overflow for the
 // next window. A refusal can leave a visitor's early rows without the later
-// ones, so drain marks each row of a window with overflow (WindowRefused,
-// RefusedOK). At the row cap every later row is refused. Near a memory
-// limit a later row can still fit. Sampling is no refusal: a sampled row
+// ones, so drain marks each row of a window with overflow (refusedWindow).
+// At the row cap every later row is refused. Near a memory limit a later row
+// can still fit, and a window's first row is always kept, or a window that
+// refused everything could not say so. Sampling is no refusal: a sampled row
 // carries its weight.
 type requestEventRecorder struct {
 	mu        sync.Mutex
@@ -35,8 +38,11 @@ type requestEventRecorder struct {
 	overflow  uint64 // kept rows dropped at cap this window
 	// lost counts this window's requests from its first refused row on that
 	// have no row: refused, or skipped by sampling (their sampled row may
-	// have been refused). lostOK is the part not answered with a 4xx.
+	// have been refused). lostOK is the part that could be a success of the
+	// origin (couldBeSuccess).
 	lost, lostOK uint64
+	startMs      int64        // this window's start
+	nowMs        func() int64 // wall clock, a seam for tests
 
 	// gov, when set, byte-bounds the buffer: every kept row reserves its
 	// approximate size via tryReserve (reject -> drop + overflow) and the
@@ -60,7 +66,7 @@ type requestEventRecorder struct {
 // SampleRate=1) — but a non-nil gov can still force sampling and drops
 // under memory pressure.
 func newRequestEventRecorder(maxRows, threshold int, gov *memGovernor) *requestEventRecorder {
-	return &requestEventRecorder{maxRows: maxRows, threshold: threshold, gov: gov}
+	return (&requestEventRecorder{maxRows: maxRows, threshold: threshold, gov: gov}).started()
 }
 
 // newRequestEventRecorderV2 builds a mode_v2 recorder: served rows are kept
@@ -68,7 +74,13 @@ func newRequestEventRecorder(maxRows, threshold int, gov *memGovernor) *requestE
 // once seenBlocked passes blockedThreshold in a window. A blockedThreshold
 // <= 0 disables load-based sampling for non-served rows too.
 func newRequestEventRecorderV2(maxRows, blockedThreshold int, gov *memGovernor) *requestEventRecorder {
-	return &requestEventRecorder{maxRows: maxRows, blockedThreshold: blockedThreshold, gov: gov, modeV2: true}
+	return (&requestEventRecorder{maxRows: maxRows, blockedThreshold: blockedThreshold, gov: gov, modeV2: true}).started()
+}
+
+func (r *requestEventRecorder) started() *requestEventRecorder {
+	r.nowMs = func() int64 { return time.Now().UnixMilli() }
+	r.startMs = r.nowMs()
+	return r
 }
 
 // requestEventRowFixedBytes over-approximates the in-memory fixed cost of
@@ -170,9 +182,18 @@ func (r *requestEventRecorder) keepOrSkipLocked(row *requestEventRow, keep bool,
 
 func (r *requestEventRecorder) loseLocked(row *requestEventRow) {
 	r.lost++
-	if row.Status < 400 || row.Status > 499 {
+	if couldBeSuccess(row) {
 		r.lostOK++
 	}
+}
+
+// couldBeSuccess is the app's error share turned round: a row that share
+// counts (its origin rows: not exempt, not behind a front proxy, served or
+// passed on an earlier challenge) and that is no 4xx. A challenge page is a
+// 200 that says nothing about the visitor.
+func couldBeSuccess(row *requestEventRow) bool {
+	return (row.Status < 400 || row.Status > 499) && !row.DefenseExempt && row.FrontProxy == "" &&
+		(row.Disposition == dispServed || row.Disposition == dispChallengePassedPrior)
 }
 
 // sampleDecision applies the deterministic 1-in-factor keep rule for the
@@ -197,12 +218,13 @@ func (r *requestEventRecorder) appendLocked(row *requestEventRow, rate uint16) {
 	}
 	if r.gov != nil {
 		n := requestEventRowBytes(row)
-		if !r.gov.tryReserve(n) {
+		if r.gov.tryReserve(n) {
+			r.reservedBytes += n
+		} else if len(r.rows) > 0 {
 			r.overflow++
 			r.loseLocked(row)
 			return
-		}
-		r.reservedBytes += n
+		} // else the window's first row: kept, unreserved
 	}
 	row.SampleRate = rate
 	r.rows = append(r.rows, *row)
@@ -212,11 +234,11 @@ func (r *requestEventRecorder) appendLocked(row *requestEventRow, rate uint16) {
 // reservation, and resets the window's counters, returning the rows plus this
 // window's overflow. With overflow it marks every row, outside the lock.
 func (r *requestEventRecorder) drain() ([]requestEventRow, uint64) {
-	rows, overflow, lost, lostOK := r.take()
+	rows, overflow, win := r.take()
 	if overflow > 0 {
-		n, ok := clampUint32(lost), clampUint32(lostOK)
+		win.ID = rand.Uint64()
 		for i := range rows {
-			rows[i].WindowRefused, rows[i].RefusedOK = n, ok
+			rows[i].Window = &win
 		}
 	}
 	return rows, overflow
@@ -224,11 +246,18 @@ func (r *requestEventRecorder) drain() ([]requestEventRow, uint64) {
 
 func clampUint32(n uint64) uint32 { return uint32(min(n, math.MaxUint32)) }
 
-func (r *requestEventRecorder) take() (rows []requestEventRow, overflow, lost, lostOK uint64) {
+func (r *requestEventRecorder) take() (rows []requestEventRow, overflow uint64, win refusedWindow) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	rows, overflow, lost, lostOK = r.rows, r.overflow, r.lost, r.lostOK
+	rows, overflow = r.rows, r.overflow
+	win = refusedWindow{
+		StartMs: r.startMs,
+		EndMs:   max(r.nowMs(), r.startMs), // the wall clock can step back
+		Kept:    clampUint32(uint64(len(rows))),
+		Refused: clampUint32(r.lost), RefusedOK: clampUint32(r.lostOK),
+	}
+	r.startMs = win.EndMs
 	if r.gov != nil && r.reservedBytes > 0 {
 		r.gov.release(r.reservedBytes)
 	}
@@ -237,5 +266,5 @@ func (r *requestEventRecorder) take() (rows []requestEventRow, overflow, lost, l
 	r.seen = 0
 	r.seenBlocked = 0
 	r.overflow, r.lost, r.lostOK = 0, 0, 0
-	return rows, overflow, lost, lostOK
+	return rows, overflow, win
 }

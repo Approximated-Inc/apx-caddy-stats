@@ -93,7 +93,7 @@ func TestRequestEventRecorder_GovernorByteBudget_DropsAndCounts(t *testing.T) {
 		r.record(requestEventRow{Path: "/p", UA: "ua"})
 	}
 	rows, overflow := r.drain()
-	require.Empty(t, rows, "no row may buffer past the share budget")
+	require.Len(t, rows, 1, "no row but the window's first may buffer past the share budget")
 	require.Positive(t, overflow, "budget-rejected rows must count as overflow")
 	require.Equal(t, int64(g.shareBudget), g.bufferBytes.Load(),
 		"rejected rows must not leak reservations")
