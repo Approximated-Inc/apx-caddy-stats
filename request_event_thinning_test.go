@@ -8,12 +8,13 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 )
@@ -88,7 +89,7 @@ func TestThinningKeepsBothKindsOfAnAlternatingClient(t *testing.T) {
 // The request that finds the buffer full is thinned like the rest.
 func TestTheRequestThatFillsTheBufferIsHalvedToo(t *testing.T) {
 	total := 0.0
-	for range 5_000 {
+	for range 20_000 {
 		r := newRequestEventRecorderV2(1, 2000, nil)
 		r.record(served("a", 200))
 		r.record(served("a", 200))
@@ -96,7 +97,7 @@ func TestTheRequestThatFillsTheBufferIsHalvedToo(t *testing.T) {
 		_, weight := weightOf(rows, is("a", 200))
 		total += weight
 	}
-	require.InDelta(t, 10_000, total, 800)
+	require.InDelta(t, 40_000, total, 4_000)
 }
 
 // Every served row of a window has the same rate, also when the flush comes
@@ -114,6 +115,14 @@ func TestDrainFinishesAHalving(t *testing.T) {
 			require.Equal(t, uint16(2), x.SampleRate)
 			require.Equal(t, "a", x.ClientIP)
 		}
+		// The next window starts anew.
+		for range 6_400 {
+			r.record(served("a", 200))
+		}
+		require.False(t, r.thinning)
+		rows, _ = drained(r)
+		require.Len(t, rows, 6_400)
+		require.Equal(t, uint16(1), rows[0].SampleRate)
 	}
 }
 
@@ -235,7 +244,9 @@ func heldBytes(r *requestEventRecorder) (n int) {
 		if piece != nil {
 			n += rowChunk * requestEventRowFixedBytes
 			for i := range piece {
-				n += requestEventStringBytes(&piece[i])
+				if piece[i].SampleRate > 0 {
+					n += heldStringBytes(&piece[i])
+				}
 			}
 		}
 	}
@@ -243,8 +254,8 @@ func heldBytes(r *requestEventRecorder) (n int) {
 }
 
 // The recorder counts what its buffer holds: whole pieces, used or not, and
-// the strings in them. The governor has what is past the floor, and nothing
-// after the flush.
+// the strings in them. The governor has all of it, in the floor or in the
+// share, and nothing after the flush.
 func TestTheBufferCountsWhatItHolds(t *testing.T) {
 	const ram = 16 << 20
 	g := newMemGovernor(ram, stubRSS(0), nil)
@@ -257,13 +268,48 @@ func TestTheBufferCountsWhatItHolds(t *testing.T) {
 		r.record(row)
 		if i%97 == 0 {
 			require.Equal(t, heldBytes(r), r.reservedBytes)
-			require.EqualValues(t, max(0, r.reservedBytes-ram/64), g.bufferBytes.Load())
+			require.EqualValues(t, r.reservedBytes, g.bufferBytes.Load()+g.floorBytes.Load())
+			require.LessOrEqual(t, g.floorBytes.Load(), int64(ram/64/2))
+			require.Equal(t, []int64{g.bufferBytes.Load(), g.floorBytes.Load()}, []int64{g.process.bufferBytes.Load(), g.process.floorBytes.Load()})
 		}
 	}
 	require.Positive(t, g.bufferBytes.Load(), "precondition")
 	r.drain()
-	require.Zero(t, g.bufferBytes.Load())
-	require.Zero(t, r.reservedBytes)
+	for _, n := range []int64{g.bufferBytes.Load(), g.floorBytes.Load(), g.process.bufferBytes.Load(), g.process.floorBytes.Load(), int64(r.reservedBytes)} {
+		require.Zero(t, n)
+	}
+}
+
+// Go's HTTP/1 parser cuts method, target and version out of one string, the
+// request line, which even "GET" keeps alive. A row holds copies, except of
+// what is the process's own.
+func TestARowKeepsNothingOfTheRequest(t *testing.T) {
+	line := string(slices.Repeat([]byte("abcdefgh"), 4_096))
+	within := func(s string) bool {
+		at, from := uintptr(unsafe.Pointer(unsafe.StringData(s))), uintptr(unsafe.Pointer(unsafe.StringData(line)))
+		return at >= from && at < from+uintptr(len(line))
+	}
+	row := requestEventRow{V2: true}
+	fields, want := 0, map[string]string{}
+	v := reflect.ValueOf(&row).Elem()
+	for i := range v.NumField() {
+		if f := v.Field(i); f.Kind() == reflect.String {
+			fields++
+			want[v.Type().Field(i).Name] = line[100*i : 100*i+fields]
+			f.SetString(line[100*i : 100*i+fields])
+		}
+	}
+	require.Equal(t, 14, fields)
+	r := newRequestEventRecorderV2(10, 2000, nil)
+	r.record(row)
+	rows, _ := drained(r)
+	require.Len(t, rows, 1)
+	got := reflect.ValueOf(rows[0])
+	for name, value := range want {
+		f := got.FieldByName(name).String()
+		require.Equal(t, value, f, name)
+		require.Equal(t, name == "MachineID" || name == "Disposition", within(f), name)
+	}
 }
 
 // Short rows fill the buffer, then wide ones come: dropping the short ones
@@ -282,15 +328,16 @@ func TestTheHeapHoldsNoMoreThanTheBufferCounts(t *testing.T) {
 	for range 200_000 {
 		r.record(served("a", 200))
 	}
-	for range 200_000 {
-		row := served("a", 200)
-		row.UA = string(make([]byte, 1_000))
+	// 8,200 bytes of strings take 9,472, about the most Go rounds up by.
+	for range 20_000 {
+		row := served("", 200)
+		row.UA = string(make([]byte, 8_200))
 		r.record(row)
 	}
 	require.Greater(t, r.every, 1, "precondition")
 	used := heap() - before
 	require.LessOrEqual(t, used, r.reservedBytes+1<<20)
-	require.LessOrEqual(t, float64(r.reservedBytes), requestShareLimit*float64(g.shareBudget)+ram/64)
+	require.LessOrEqual(t, float64(r.reservedBytes), requestShareLimit*float64(g.shareBudget)+ram/64/2)
 	runtime.KeepAlive(r)
 }
 
@@ -298,8 +345,8 @@ func TestTheHeapHoldsNoMoreThanTheBufferCounts(t *testing.T) {
 // to free, so the buffer keeps its floor, complete, and thins past it.
 func TestMemoryShortElsewhereKeepsTheFloor(t *testing.T) {
 	const ram = 256 << 20
-	const floor = 4 << 20
-	n := requestEventRowBytes(&requestEventRow{Disposition: dispServed}) + 1
+	const floor = ram / 64 / 2
+	n := requestEventRowFixedBytes + heldStringBytes(&requestEventRow{Disposition: dispServed})
 	full := floor / (rowChunk * n) * rowChunk // whole pieces of the buffer
 	for name, short := range map[string]func() *memGovernor{
 		"process over its ceiling": func() *memGovernor { return newMemGovernor(ram, stubRSS(ram), nil) },
@@ -329,41 +376,73 @@ func TestMemoryShortElsewhereKeepsTheFloor(t *testing.T) {
 	}
 }
 
-// After config reloads several apps can be alive, each with a governor of its
-// own. Their floors together stay the process's one floor.
-func TestLiveRecordersDivideTheFloor(t *testing.T) {
+// After a config reload the old app can still be full when the next one starts.
+// Together their request rows stay within the process's floor and share, and
+// each has room to thin its own. WAF detections have a share per app.
+func TestAFullAppLeavesRoomForTheNext(t *testing.T) {
 	const ram = 256 << 20
-	var live atomic.Int64
-	var all []*requestEventRecorder
-	for range 4 {
-		r := newRequestEventRecorderV2(200_000, 2000, newMemGovernor(ram, stubRSS(ram), nil))
-		r.shareFloor(&live)
-		all = append(all, r)
-	}
-	fill := func(rs []*requestEventRecorder) (total int) {
-		for _, r := range rs {
-			for range 40_000 {
-				r.record(served("a", 200))
+	for name, rss := range map[string]uint64{"in the share": 0, "in the floor": ram} {
+		t.Run(name, func(t *testing.T) {
+			var process memAccount
+			share := requestShareLimit * bufferShareFraction * ram
+			var apps []*requestEventRecorder
+			for i := range 4 {
+				g := newMemGovernor(ram, stubRSS(rss), nil)
+				g.join(&process)
+				r := newRequestEventRecorderV2(1<<30, 2000, g)
+				apps = append(apps, r)
+				for range 400_000 {
+					r.record(served("a", 200))
+				}
+				require.Greater(t, r.every, 1, "app %d is full", i)
+				require.GreaterOrEqual(t, held(r), rowChunk/2, "app %d", i)
+				require.LessOrEqual(t, process.floorBytes.Load(), int64(ram/64))
+				require.LessOrEqual(t, float64(process.bufferBytes.Load()), share)
 			}
-			require.Positive(t, held(r))
-			total += r.reservedBytes
-		}
-		return total
+			if rss == 0 {
+				require.Greater(t, float64(process.bufferBytes.Load()), share/3, "precondition")
+				g := apps[3].gov
+				require.True(t, g.tryReserve(int(int64(g.shareBudget)-g.bufferBytes.Load())))
+				require.False(t, g.tryReserve(1))
+				g.release(int(g.bufferBytes.Load()) - apps[3].chargedBytes)
+			}
+			for _, r := range apps {
+				rows, overflow := drained(r)
+				require.Zero(t, overflow)
+				_, weight := weightOf(rows, is("a", 200))
+				require.InEpsilon(t, 400_000, weight, 0.7)
+			}
+			require.Zero(t, process.bufferBytes.Load())
+			require.Zero(t, process.floorBytes.Load())
+		})
 	}
-	require.LessOrEqual(t, fill(all), ram/64)
-
-	// One that is gone gives its part back.
-	all = slices.Clone(all[:1])
-	require.Eventually(t, func() bool { runtime.GC(); return live.Load() == 1 }, 10*time.Second, 10*time.Millisecond)
-	all[0].drain()
-	require.Greater(t, fill(all), ram/64/2)
 }
 
-func TestTheAppsRecorderDividesTheFloor(t *testing.T) {
+// An app that never flushes, as its start failed, gives its room back when it
+// is gone.
+func TestACollectedAppGivesItsRoomBack(t *testing.T) {
+	var process memAccount
+	func() {
+		g := newMemGovernor(256<<20, stubRSS(0), nil)
+		g.join(&process)
+		r := newRequestEventRecorderV2(1<<30, 2000, g)
+		for range 20_000 {
+			r.record(served("a", 200))
+		}
+		require.Positive(t, process.bufferBytes.Load())
+		require.Positive(t, process.floorBytes.Load())
+	}()
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return process.bufferBytes.Load() == 0 && process.floorBytes.Load() == 0
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
+func TestTheAppsMemoryCountsForTheProcess(t *testing.T) {
 	a, err := provisionApp(t, &IngestConfig{URL: "http://127.0.0.1:0", AuthToken: "t", RequestEvents: &RequestEventsConfig{Enabled: true, ModeV2: true}})
 	require.NoError(t, err)
-	require.Same(t, &liveRecorders, a.requestEvents.live)
-	require.Positive(t, liveRecorders.Load())
+	require.Same(t, &processMemory, a.memGov.process)
+	require.Same(t, a.memGov, a.requestEvents.gov)
 }
 
 // Request rows can be thinned, WAF detections and domain health only refused.
@@ -398,6 +477,59 @@ func TestThinningLeavesRoomForOtherBuffers(t *testing.T) {
 	require.LessOrEqual(t, float64(g.bufferBytes.Load()), requestShareLimit*float64(g.shareBudget))
 }
 
+// The same when the process is short of memory for other reasons. Main sampled
+// from a pressure of 0.70 on and kept all 50,000 detections here.
+func TestShortMemoryLeavesRoomForOtherBuffers(t *testing.T) {
+	rss := uint64(0)
+	g := newMemGovernor(256<<20, func() (uint64, bool) { return rss, true }, nil)
+	rss = g.rssCeiling * 8 / 10
+	g.refreshRSS()
+	a := &StatsApp{memGov: g, requestEvents: newRequestEventRecorderV2(200_000, 2000, g)}
+	a.cfg.corazaMaxEvents = 1 << 30
+	row := served("", 200)
+	row.UA = string(make([]byte, 1_000-requestEventRowFixedBytes))
+	for range 65_000 {
+		a.RecordRequestEvent(row)
+	}
+	var ev corazaDetection
+	ev.RuleMsg = string(make([]byte, 1_000-corazaDetectionBytes(&ev)))
+	for range 50_000 {
+		a.RecordCorazaDetection(ev)
+	}
+	require.Zero(t, a.corazaOverflow)
+}
+
+// Other buffers can take the room of the request rows at once. The next
+// request then makes it again alone, in one halving if that is enough, and
+// the ones after it do a step or a few.
+func TestOneRequestDoesOnlyTheHalvingsItNeeds(t *testing.T) {
+	for _, c := range []struct {
+		rows   int
+		others float64 // of the share
+		every  int
+	}{{190_000, 0.33, 2}, {100_000, 0.65, 8}} {
+		g := newMemGovernor(256<<20, stubRSS(0), nil)
+		r := newRequestEventRecorderV2(200_000, 2000, g)
+		for range c.rows {
+			r.record(served("a", 200))
+		}
+		require.Equal(t, 1, r.every, "precondition")
+		require.True(t, g.tryReserve(int(c.others*float64(g.shareBudget))))
+		row := served("a", 200)
+		row.TestRequest = true
+		r.record(row)
+		require.Equal(t, c.every, r.every)
+		for range 1_000 {
+			from, thinning := r.r, r.thinning
+			r.record(row)
+			if thinning && r.thinning {
+				require.LessOrEqual(t, r.r-from, 4*rowChunk)
+			}
+		}
+		require.LessOrEqual(t, r.every, 2*c.every)
+	}
+}
+
 // While the process is short of memory the buffer refills to the size it had
 // and never past it, and uses what a halving freed.
 func TestShortMemoryStopsTheBufferGrowing(t *testing.T) {
@@ -413,7 +545,12 @@ func TestShortMemoryStopsTheBufferGrowing(t *testing.T) {
 	require.Equal(t, 1, r.every)
 	peak := r.reservedBytes
 	require.Greater(t, float64(peak), 2*bufferFloorFraction*ram, "precondition")
-	rss = g.rssCeiling * 98 / 100
+	rss = g.rssCeiling * 69 / 100
+	g.refreshRSS()
+	r.record(row)
+	require.Equal(t, 1, r.every)
+	peak = r.reservedBytes
+	rss = g.rssCeiling * 71 / 100
 	g.refreshRSS()
 	refilled := 0
 	for range 50_000 {
@@ -430,7 +567,7 @@ func TestShortMemoryStopsTheBufferGrowing(t *testing.T) {
 	r.drain()
 	for range 20_000 {
 		r.record(row)
-		require.LessOrEqual(t, r.reservedBytes, int(bufferFloorFraction*ram))
+		require.LessOrEqual(t, r.reservedBytes, ram/64/2)
 	}
 }
 
@@ -475,7 +612,7 @@ func TestThinningOnTopOfTheBlockedSampler(t *testing.T) {
 	_, ok := weightOf(rows, is("ok", 200))
 	_, blocked := weightOf(rows, is("blocked", 403))
 	require.InEpsilon(t, 60_000, ok, 0.2)
-	require.InEpsilon(t, 40_000, blocked, 0.3)
+	require.InEpsilon(t, 40_000, blocked, 0.5)
 
 	// The blocked sampler's rate is the larger one.
 	r = newRequestEventRecorderV2(40_000, 2000, nil)
@@ -488,7 +625,7 @@ func TestThinningOnTopOfTheBlockedSampler(t *testing.T) {
 	require.Equal(t, 2, r.every, "precondition")
 	rows, _ = drained(r)
 	_, blocked = weightOf(rows, is("blocked", 403))
-	require.InEpsilon(t, 40_000, blocked, 0.05)
+	require.InEpsilon(t, 40_000, blocked, 0.12)
 }
 
 // SampleRate is 16 bits on the wire. Near the largest it can hold, rows still

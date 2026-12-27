@@ -3,9 +3,8 @@ package apxstats
 import (
 	"math"
 	"math/rand/v2"
-	"runtime"
+	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 // requestEventRecorder accumulates raw request_event rows per flush window, in
@@ -23,12 +22,15 @@ import (
 // with chance 1/every. It repeats when the buffer fills again.
 //
 // Both draw at random, and a row's SampleRate is n times the window's every,
-// whether it came before a halving or after. So the weights add up to the
-// requests made, on average, for every visitor and kind of request. Keeping
-// every nth row would keep all errors of a client that alternates.
+// whether it came before a halving or after. On average the weights add up to
+// the requests made, for every visitor and kind of request. That holds for no
+// single window: a visitor's rows can all be gone. Keeping every nth row would
+// keep all errors of a client that alternates.
 //
-// The halving runs along with the requests, rowChunk rows for each, as they
-// wait on mu.
+// The halving runs along with the requests, which wait on mu: rowChunk rows
+// for each, or as many as it takes to make room for the row. When other
+// buffers took the room at once, that is all of them: up to about 2 ms for
+// 200,000, and half of that for each further halving it needs.
 type requestEventRecorder struct {
 	mu        sync.Mutex
 	rows      requestEventRows
@@ -47,10 +49,9 @@ type requestEventRecorder struct {
 
 	// gov, when set, byte-bounds the buffer (reserve). nil = ungoverned (tests).
 	gov           *memGovernor
-	live          *atomic.Int64 // recorders that share the floor, nil = this one
-	reservedBytes int           // held by the buffer
-	chargedBytes  int           // the part of it past the floor, held in gov
-	peakBytes     int           // the most reservedBytes was this window
+	reservedBytes int // held by the buffer
+	chargedBytes  int // the part of it in the governed share, not the floor
+	peakBytes     int // the most reservedBytes was this window
 
 	// mode_v2: served rows are never sampled by number while non-served
 	// (blocked/rate-limited/challenge) rows use blockedThreshold with their own
@@ -62,7 +63,7 @@ type requestEventRecorder struct {
 
 // rowChunk is the size of the buffer's pieces. The buffer grows without a
 // copy and a halving gives whole pieces back. It is also how many rows one
-// request halves: far more than it adds, in under a microsecond.
+// request halves: far more than it adds, in about a microsecond.
 const rowChunk = 64
 
 // requestEventRows holds rows in pieces of rowChunk, the last one filled last.
@@ -82,28 +83,17 @@ const (
 	maxEvery = 1 << 15
 
 	// bufferFloorFraction of the machine's memory (4 MB of 256 MB) is for
-	// request rows alone, beside the governed share and whatever else is
-	// short: thinning a nearly empty buffer frees nothing. After a config
-	// reload several apps can be alive, which divide it.
+	// request rows alone, of all apps, beside the governed share and whatever
+	// else is short: thinning a nearly empty buffer frees nothing.
 	bufferFloorFraction = 1.0 / 64
 	// requestShareLimit is the part of the governed share past which request
 	// rows are thinned. The rest is for WAF detections and domain health,
 	// which can only be refused. Sampling used to start at the same point.
 	requestShareLimit = 0.70
-	// growthPressureLimit is the governor pressure past which the buffer stops
-	// growing.
-	growthPressureLimit = 0.85
+	// growthPressureLimit is the governor pressure from which the buffer stops
+	// growing. Also where sampling started.
+	growthPressureLimit = 0.70
 )
-
-// liveRecorders counts the process's recorders until they are collected.
-var liveRecorders atomic.Int64
-
-// shareFloor makes r divide its floor with the other recorders counted in live.
-func (r *requestEventRecorder) shareFloor(live *atomic.Int64) {
-	r.live = live
-	live.Add(1)
-	runtime.AddCleanup(r, func(live *atomic.Int64) { live.Add(-1) }, live)
-}
 
 // newRequestEventRecorder builds a recorder holding at most maxRows rows that
 // begins sampling once threshold emits have been seen in a window. A threshold
@@ -120,7 +110,7 @@ func newRequestEventRecorderV2(maxRows, blockedThreshold int, gov *memGovernor) 
 }
 
 // requestEventRowFixedBytes over-approximates the in-memory fixed cost of
-// one buffered row (unsafe.Sizeof(requestEventRow{}) plus string rounding).
+// one buffered row (unsafe.Sizeof(requestEventRow{}) plus slack).
 // Pinned by TestRowFixedBytesCoverStructSizes against the real Sizeof.
 // Bumped from 192 when the mode_v2 fields (TsUnixMs/MachineID/MachineSeq/
 // Disposition/Host/V2) were added, then to 336 for UpstreamFailureReason
@@ -133,6 +123,34 @@ func requestEventRowBytes(row *requestEventRow) int {
 	return requestEventRowFixedBytes + requestEventStringBytes(row)
 }
 
+// ownStrings copies the row's strings out of the request, into one allocation.
+// Even a short one can be a slice of the whole request line, which it would
+// keep alive. MachineID and Disposition are the process's own.
+func (row *requestEventRow) ownStrings() {
+	fields := [...]*string{&row.ClientIP, &row.ForwardedIP, &row.FrontProxy, &row.Method, &row.Path, &row.PathBucket,
+		&row.HTTPVersion, &row.UA, &row.Origin, &row.Host, &row.RequestID, &row.UpstreamFailureReason}
+	n := 0
+	for _, s := range fields {
+		n += len(*s)
+	}
+	var b strings.Builder
+	b.Grow(n)
+	for _, s := range fields {
+		b.WriteString(*s)
+	}
+	all := b.String()
+	for _, s := range fields {
+		*s, all = all[:len(*s)], all[len(*s):]
+	}
+}
+
+// heldStringBytes covers the allocation of ownStrings, which Go rounds up by
+// at most an eighth or 16 bytes.
+func heldStringBytes(row *requestEventRow) int {
+	n := requestEventStringBytes(row)
+	return n + n/8 + 16
+}
+
 func requestEventStringBytes(row *requestEventRow) int {
 	return len(row.ClientIP) + len(row.ForwardedIP) + len(row.FrontProxy) +
 		len(row.Method) + len(row.Path) + len(row.PathBucket) +
@@ -142,7 +160,7 @@ func requestEventStringBytes(row *requestEventRow) int {
 
 // record considers one row for the current window. The Abuse Monitor's own
 // test requests are never sampled: they are few, nobody else can send them,
-// and it looks for each one.
+// and it looks for each one. Only a buffer that holds nothing else refuses one.
 func (r *requestEventRecorder) record(row requestEventRow) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -169,7 +187,7 @@ func (r *requestEventRecorder) record(row requestEventRow) {
 		}
 	}
 
-	size := requestEventStringBytes(&row)
+	size := heldStringBytes(&row)
 	for !r.reserve(size) {
 		if !r.thinning {
 			if r.every >= maxEvery {
@@ -193,7 +211,9 @@ func (r *requestEventRecorder) record(row requestEventRow) {
 	if r.n%rowChunk == 0 {
 		r.rows = append(r.rows, make([]requestEventRow, rowChunk))
 	}
-	*r.rows.at(r.n) = row
+	kept := r.rows.at(r.n)
+	*kept = row
+	kept.ownStrings()
 	r.n++
 }
 
@@ -207,9 +227,9 @@ func halveRow(rate int, coin bool) (keep bool, doubled int) {
 }
 
 // reserve takes a place for one more row with size bytes of strings, or
-// reports that there is none. The floor is always there. What is past it
-// counts in the governed share, up to requestShareLimit of it, and while the
-// process is short of memory the buffer only refills to the size it had.
+// reports that there is none. What the floor has no room for counts in the
+// governed share, and while the process is short of memory the buffer only
+// refills to the size it had.
 func (r *requestEventRecorder) reserve(size int) bool {
 	if r.n-(r.r-r.w) >= r.maxRows {
 		return false
@@ -222,39 +242,31 @@ func (r *requestEventRecorder) reserve(size int) bool {
 		return true
 	}
 	own := r.reservedBytes + size
-	if more := own - r.floor() - r.chargedBytes; more > 0 {
+	if !g.reserveFloor(size) {
 		// pressure() reads low when the process was over its ceiling at the start.
 		if own > r.peakBytes && (g.pressure() >= growthPressureLimit || g.cachedRSS.Load() > g.rssCeiling) {
 			return false
 		}
-		if !g.reserveUnder(more, int64(requestShareLimit*float64(g.shareBudget))) {
+		if !g.reserveRows(size) {
 			return false
 		}
-		r.chargedBytes += more
+		r.chargedBytes += size
 	}
 	r.reservedBytes = own
 	r.peakBytes = max(r.peakBytes, own)
 	return true
 }
 
-func (r *requestEventRecorder) floor() int {
-	floor := int(bufferFloorFraction * float64(r.gov.totalRAM))
-	if r.live != nil {
-		floor /= int(max(r.live.Load(), 1))
-	}
-	return floor
-}
-
-// freed gives n bytes back, those past the floor first.
+// freed gives n bytes back, those in the governed share first.
 func (r *requestEventRecorder) freed(n int) {
 	if r.gov == nil {
 		return
 	}
+	charged := min(n, r.chargedBytes)
+	r.gov.release(charged)
+	r.gov.releaseFloor(n - charged)
+	r.chargedBytes -= charged
 	r.reservedBytes -= n
-	if less := r.chargedBytes - max(r.reservedBytes-r.floor(), 0); less > 0 {
-		r.gov.release(less)
-		r.chargedBytes -= less
-	}
 }
 
 // thinLocked does the next rowChunk rows of a halving. Caller holds r.mu.
@@ -289,7 +301,7 @@ func thinRows(rows requestEventRows, w, from, end, to int) (int, int) {
 			keep, rate := halveRow(int(row.SampleRate), coins&1 == 1)
 			coins >>= 1
 			if !keep {
-				free += requestEventStringBytes(row)
+				free += heldStringBytes(row)
 				*row = requestEventRow{}
 				continue
 			}
@@ -320,10 +332,8 @@ func (r *requestEventRecorder) drain() (requestEventRows, uint64) {
 	r.mu.Lock()
 	rows, overflow, n := r.rows, r.overflow, r.n
 	thinning, w, from, to := r.thinning, r.w, r.r, r.to
-	if r.gov != nil {
-		r.gov.release(r.chargedBytes)
-	}
-	r.reservedBytes, r.chargedBytes, r.peakBytes = 0, 0, 0
+	r.freed(r.reservedBytes)
+	r.peakBytes = 0
 	r.rows, r.n = nil, 0
 	r.seen, r.seenBlocked, r.overflow = 0, 0, 0
 	r.every, r.thinning, r.w, r.r = 1, false, 0, 0

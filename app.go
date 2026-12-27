@@ -551,6 +551,7 @@ func (a *StatsApp) Provision(ctx caddy.Context) error {
 	// can't know it). Byte-bounds the request_events + coraza buffers.
 	totalRAM := clampTotalRAM(detectTotalRAM())
 	a.memGov = newMemGovernor(totalRAM, readProcessRSS, a.logger)
+	a.memGov.join(&processMemory)
 	a.logger.Info("apx_stats: memory governor sized",
 		zap.Uint64("total_ram_bytes", totalRAM),
 		zap.Uint64("buffer_share_budget_bytes", a.memGov.shareBudget),
@@ -576,7 +577,6 @@ func (a *StatsApp) Provision(ctx caddy.Context) error {
 				a.memGov,
 			)
 		}
-		a.requestEvents.shareFloor(&liveRecorders)
 	}
 	a.initL4IpState()
 	if a.cfg.fingerprintMaxKeys > 0 {
