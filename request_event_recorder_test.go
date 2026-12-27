@@ -13,7 +13,7 @@ func TestRequestEventRecorder_BelowThreshold_KeepsAllSampleRate1(t *testing.T) {
 	for i := 0; i < n; i++ {
 		r.record(requestEventRow{VhostID: uint32(i)})
 	}
-	rows, overflow := r.drain()
+	rows, overflow := drained(r)
 	require.Len(t, rows, n)
 	require.Zero(t, overflow)
 	for _, row := range rows {
@@ -27,7 +27,7 @@ func TestRequestEventRecorder_AboveThreshold_SamplesAndStamps(t *testing.T) {
 	for i := 0; i < n; i++ {
 		r.record(requestEventRow{VhostID: uint32(i)})
 	}
-	rows, _ := r.drain()
+	rows, _ := drained(r)
 	// Sampling engaged: meaningfully fewer than n kept.
 	require.Less(t, len(rows), n)
 	require.NotEmpty(t, rows)
@@ -49,17 +49,17 @@ func TestRequestEventRecorder_DrainResetsWindow(t *testing.T) {
 	for i := 0; i < 1_000; i++ {
 		r.record(requestEventRow{VhostID: uint32(i)})
 	}
-	rows, overflow := r.drain()
+	rows, overflow := drained(r)
 	require.NotEmpty(t, rows)
 	require.Greater(t, rows[0].SampleRate, uint16(1))
 	require.Zero(t, overflow)
 
 	// Second drain: window reset -> empty + no overflow.
-	rows, overflow = r.drain()
+	rows, overflow = drained(r)
 	require.Empty(t, rows)
 	require.Zero(t, overflow)
 	r.record(requestEventRow{})
-	rows, _ = r.drain()
+	rows, _ = drained(r)
 	require.Len(t, rows, 1)
 	require.Equal(t, uint16(1), rows[0].SampleRate, "a new window starts complete")
 
@@ -70,7 +70,7 @@ func TestRequestEventRecorder_DrainResetsWindow(t *testing.T) {
 	}
 	r2.drain() // exhaust window
 	r2.record(requestEventRow{})
-	rows, _ = r2.drain()
+	rows, _ = drained(r2)
 	require.Len(t, rows, 1)
 	require.Equal(t, uint16(1), rows[0].SampleRate)
 }
@@ -85,7 +85,7 @@ func TestRequestEventRecorder_NoPressure_NoSampling(t *testing.T) {
 	for i := 0; i < n; i++ {
 		r.record(requestEventRow{Path: "/p"})
 	}
-	rows, overflow := r.drain()
+	rows, overflow := drained(r)
 	require.Len(t, rows, n)
 	require.Zero(t, overflow)
 	for _, row := range rows {
@@ -102,7 +102,7 @@ func TestRequestEventRecorder_DrainReleasesGovernorBytes(t *testing.T) {
 	}
 	require.Positive(t, g.bufferBytes.Load(), "buffered rows must hold reservations")
 
-	rows, _ := r.drain()
+	rows, _ := drained(r)
 	require.NotEmpty(t, rows)
 	require.Zero(t, g.bufferBytes.Load(), "drain must release every byte it reserved")
 	require.True(t, g.tryReserve(int(g.shareBudget)), "the full budget is usable next window")
@@ -116,7 +116,7 @@ func TestRequestEventRecorderV2_ServedUnsampled(t *testing.T) {
 	for i := 0; i < n; i++ {
 		r.record(requestEventRow{Disposition: dispServed, VhostID: uint32(i)})
 	}
-	rows, overflow := r.drain()
+	rows, overflow := drained(r)
 	require.Zero(t, overflow)
 	require.Len(t, rows, n, "served rows must not be sampled in v2")
 	for _, row := range rows {
@@ -132,7 +132,7 @@ func TestRequestEventRecorderV2_NonServedSampledByBlockedThreshold(t *testing.T)
 	for i := 0; i < n; i++ {
 		r.record(requestEventRow{Disposition: dispWafBlocked})
 	}
-	rows, _ := r.drain()
+	rows, _ := drained(r)
 	require.Less(t, len(rows), n, "non-served rows sample above the blocked threshold")
 	require.NotEmpty(t, rows)
 	sawSampled := false
@@ -155,7 +155,7 @@ func TestRequestEventRecorderV2_ServedAndBlockedIndependent(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		r.record(requestEventRow{Disposition: dispServed})
 	}
-	rows, _ := r.drain()
+	rows, _ := drained(r)
 	served := 0
 	for _, row := range rows {
 		if row.Disposition == dispServed {

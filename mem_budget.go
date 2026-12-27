@@ -22,6 +22,7 @@ import (
 const (
 	// bufferShareFraction is the slice of total RAM the governed buffers
 	// may hold combined — the "leave 60% for everything else" knob.
+	// Request rows have bufferFloorFraction beside it.
 	bufferShareFraction = 0.40
 	// rssCeilingFraction is the line total process RSS must not cross —
 	// the OOM-prevention backstop under which baseline + buffers +
@@ -150,11 +151,16 @@ func (g *memGovernor) tryReserve(n int) bool {
 	if g.cachedRSS.Load() > g.rssCeiling {
 		return false
 	}
+	return g.reserveUnder(n, int64(g.shareBudget))
+}
+
+// reserveUnder reserves n buffer bytes unless the governed buffers would then
+// hold more than limit.
+func (g *memGovernor) reserveUnder(n int, limit int64) bool {
 	nn := int64(n)
-	budget := int64(g.shareBudget)
 	for {
 		cur := g.bufferBytes.Load()
-		if cur+nn > budget {
+		if cur+nn > limit {
 			return false
 		}
 		if g.bufferBytes.CompareAndSwap(cur, cur+nn) {

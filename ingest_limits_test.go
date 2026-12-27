@@ -254,8 +254,8 @@ func TestGzipLimitExactBoundary(t *testing.T) {
 	for _, n := range []int{floodGzipFit, floodGzipFit + 1} {
 		a := floodApp(t, "http://not-used.invalid")
 		recordWireFlood(a, n)
-		rows, _ := a.requestEvents.drain()
-		body, err := encodeBatchWith(batchParts{}, a.ProxyServerIDValue, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
+		rows, _ := drained(a.requestEvents)
+		body, err := encodeBatchWith(batchParts{}, a.ProxyServerIDValue, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, pieces(rows))
 		require.NoError(t, err)
 		sizes[n] = len(body)
 	}
@@ -299,7 +299,7 @@ func rawFloodRows(t *testing.T, ps uint32, target int) []requestEventRow {
 		}
 	}
 	inflated := func(rows []requestEventRow) int {
-		body, err := encodeBatchWith(batchParts{}, ps, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
+		body, err := encodeBatchWith(batchParts{}, ps, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, pieces(rows))
 		require.NoError(t, err)
 		zr, err := gzip.NewReader(bytes.NewReader(body))
 		require.NoError(t, err)

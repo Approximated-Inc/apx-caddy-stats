@@ -130,7 +130,7 @@ func runPrivacyPipeline(t *testing.T, o privacyRunOptions) privacyRun {
 	app.mu.Lock()
 	run.uniques = append(run.uniques, app.uniques...)
 	app.mu.Unlock()
-	body, err := encodeBatch(42, 0, nil, nil, nil, l4IpSnap{}, nil, nil, run.detections, nil, nil, run.events)
+	body, err := encodeBatch(42, 0, nil, nil, nil, l4IpSnap{}, nil, nil, run.detections, nil, nil, pieces(run.events))
 	require.NoError(t, err)
 	run.encoded = gunzipString(t, body)
 	return run

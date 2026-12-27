@@ -8,12 +8,28 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+// drained is what a flush gets, in one slice.
+func drained(r *requestEventRecorder) (rows []requestEventRow, overflow uint64) {
+	in, overflow := r.drain()
+	for _, piece := range in {
+		rows = append(rows, piece...)
+	}
+	return rows, overflow
+}
+
+func pieces(rows []requestEventRow) requestEventRows {
+	return slices.Collect(slices.Chunk(rows, rowChunk))
+}
 
 func served(ip string, status uint16) requestEventRow {
 	return requestEventRow{V2: true, Disposition: dispServed, ClientIP: ip, Status: status}
@@ -44,9 +60,9 @@ func TestFullBufferThinsTheWholeWindow(t *testing.T) {
 			status = 200
 		}
 		r.record(served("a", status))
-		require.LessOrEqual(t, len(r.rows), maxRows+1)
+		require.LessOrEqual(t, held(r), maxRows)
 	}
-	rows, overflow := r.drain()
+	rows, overflow := drained(r)
 	require.Zero(t, overflow)
 	require.Greater(t, len(rows), maxRows/4)
 	for _, status := range []uint16{404, 200} {
@@ -62,7 +78,7 @@ func TestThinningKeepsBothKindsOfAnAlternatingClient(t *testing.T) {
 	for i := range 12_000 {
 		r.record(served("a", []uint16{404, 200}[i%2]))
 	}
-	rows, _ := r.drain()
+	rows, _ := drained(r)
 	for _, status := range []uint16{404, 200} {
 		_, weight := weightOf(rows, is("a", status))
 		require.InDelta(t, 6_000, weight, 700, "%d", status)
@@ -76,7 +92,7 @@ func TestTheRequestThatFillsTheBufferIsHalvedToo(t *testing.T) {
 		r := newRequestEventRecorderV2(1, 2000, nil)
 		r.record(served("a", 200))
 		r.record(served("a", 200))
-		rows, _ := r.drain()
+		rows, _ := drained(r)
 		_, weight := weightOf(rows, is("a", 200))
 		total += weight
 	}
@@ -86,13 +102,13 @@ func TestTheRequestThatFillsTheBufferIsHalvedToo(t *testing.T) {
 // Every served row of a window has the same rate, also when the flush comes
 // in the middle of a halving.
 func TestDrainFinishesAHalving(t *testing.T) {
-	for _, extra := range []int{1, 2, 40, 100} {
+	for _, extra := range []int{1, 2, 40, 80} {
 		r := newRequestEventRecorderV2(6_400, 2000, nil)
 		for range 6_400 + extra {
 			r.record(served("a", 200))
 		}
-		require.Equal(t, extra < 100, r.thinning, "precondition")
-		rows, _ := r.drain()
+		require.True(t, r.thinning, "precondition")
+		rows, _ := drained(r)
 		require.InDelta(t, 3_200, len(rows), 400)
 		for _, x := range rows {
 			require.Equal(t, uint16(2), x.SampleRate)
@@ -101,8 +117,11 @@ func TestDrainFinishesAHalving(t *testing.T) {
 	}
 }
 
-// Requests wait on the recorder's lock: none halves more than thinStep rows,
-// and every row is halved once.
+// held is the number of rows the recorder would ship now.
+func held(r *requestEventRecorder) int { return r.n - (r.r - r.w) }
+
+// Requests wait on the recorder's lock: none halves more than rowChunk rows
+// while each step makes room, and every row is halved once.
 func TestHalvingRunsInSteps(t *testing.T) {
 	const maxRows = 64_000
 	r := newRequestEventRecorderV2(maxRows, 2000, nil)
@@ -110,47 +129,169 @@ func TestHalvingRunsInSteps(t *testing.T) {
 		r.record(served("a", 200))
 	}
 	require.False(t, r.thinning)
-	for i := 1; i < maxRows/thinStep; i++ {
+	steps := 0
+	for at := 0; at == 0 || r.thinning; steps++ {
 		r.record(served("a", 200))
-		require.True(t, r.thinning)
 		require.Equal(t, 2, r.every)
-		require.Equal(t, i*thinStep, r.r)
-		require.LessOrEqual(t, r.w, r.r, "new rows go to the freed places")
-		require.Len(t, r.rows, maxRows)
+		require.LessOrEqual(t, held(r), maxRows)
+		if r.thinning {
+			require.Equal(t, at+rowChunk, r.r)
+			at = r.r
+			// What was dropped or moved is gone at once.
+			for i := r.w; i < r.r; i++ {
+				if r.rows[i/rowChunk] != nil {
+					require.Equal(t, requestEventRow{}, *r.rows.at(i))
+				}
+			}
+		}
 	}
-	// Dropped rows are gone at once, or their strings would stay in memory.
-	for _, x := range r.rows[r.w:r.r] {
-		require.Equal(t, requestEventRow{}, x)
+	require.InDelta(t, maxRows/rowChunk, steps, 20)
+	rows, _ := drained(r)
+	for _, x := range rows {
+		require.Equal(t, uint16(2), x.SampleRate)
 	}
-	r.record(served("a", 200))
-	require.False(t, r.thinning)
-	require.Equal(t, 2, r.every)
+}
+
+// The row cap holds at every moment, also when a step of a halving frees
+// nothing, as here where the first rows are test requests.
+func TestTheRowCapIsNeverPassed(t *testing.T) {
+	for _, tests := range []int{0, 64, 640} {
+		r := newRequestEventRecorderV2(1_000, 2000, nil)
+		for i := range 20_000 {
+			row := served("a", 200)
+			row.TestRequest = i < tests
+			r.record(row)
+			require.LessOrEqual(t, held(r), 1_000)
+		}
+		rows, overflow := drained(r)
+		require.LessOrEqual(t, len(rows), 1_000)
+		require.Zero(t, overflow)
+	}
+}
+
+// A body too large is split by IP and then by time, which takes the buffer's
+// order for the order of the requests.
+func TestThinningKeepsTheOrder(t *testing.T) {
+	for i := range 200 {
+		r := newRequestEventRecorderV2(1_000, 2000, nil)
+		n := 1_000 + 37*i
+		for ms := range n {
+			row := served("a", 200)
+			row.TsUnixMs = int64(ms)
+			r.record(row)
+		}
+		rows, _ := drained(r)
+		require.NotEmpty(t, rows)
+		require.True(t, slices.IsSortedFunc(rows, func(a, b requestEventRow) int { return int(a.TsUnixMs - b.TsUnixMs) }), "%d", n)
+	}
+}
+
+// All ordinary rows of one kind weigh the same, however they got their rate:
+// sampled by number first and halved then, or the other way round.
+func TestARowsRateIsBothRatesMultiplied(t *testing.T) {
+	r := newRequestEventRecorderV2(3_000, 2000, nil)
+	at := map[int64]int{} // the sampler's rate of each blocked row
+	for i := range 30_000 {
+		r.record(requestEventRow{V2: true, Disposition: dispWafBlocked, TsUnixMs: int64(i)})
+		at[int64(i)] = i/2000 + 1
+	}
+	every := r.every
+	require.Greater(t, every, 1, "precondition")
+	rows, _ := drained(r)
+	for _, x := range rows {
+		require.EqualValues(t, at[x.TsUnixMs]*every, x.SampleRate)
+	}
+}
+
+// A sampler that keeps every nth row takes one side of a client that
+// alternates. Both recorders draw at random.
+func TestSamplingByNumberKeepsBothKindsOfAnAlternatingClient(t *testing.T) {
+	for name, make := range map[string]func() *requestEventRecorder{
+		"legacy": func() *requestEventRecorder { return newRequestEventRecorder(1<<30, 1000, nil) },
+		"v2":     func() *requestEventRecorder { return newRequestEventRecorderV2(1<<30, 1000, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var total [2]float64
+			for range 40 {
+				r := make()
+				for i := range 4_000 {
+					r.record(requestEventRow{V2: true, Disposition: dispChallengePassedPrior, ClientIP: "a", Status: []uint16{404, 200}[i%2]})
+				}
+				rows, _ := drained(r)
+				for i, status := range []uint16{404, 200} {
+					_, weight := weightOf(rows, is("a", status))
+					total[i] += weight / 40
+				}
+			}
+			// One run is off by 55 (one sd), the mean of 40 by 9.
+			require.InDelta(t, 2_000, total[0], 50)
+			require.InDelta(t, 2_000, total[1], 50)
+		})
+	}
 }
 
 func heldBytes(r *requestEventRecorder) (n int) {
-	for i := range r.rows {
-		if !r.thinning || i < r.w || i >= r.r {
-			n += requestEventRowBytes(&r.rows[i])
+	for _, piece := range r.rows {
+		if piece != nil {
+			n += rowChunk * requestEventRowFixedBytes
+			for i := range piece {
+				n += requestEventStringBytes(&piece[i])
+			}
 		}
 	}
 	return n
 }
 
-// The governor holds the bytes of the buffered rows and no others, in and
-// after a halving, and none after the flush.
-func TestThinningReleasesItsBytes(t *testing.T) {
-	g := newMemGovernor(256<<20, stubRSS(0), nil)
+// The recorder counts what its buffer holds: whole pieces, used or not, and
+// the strings in them. The governor has what is past the floor, and nothing
+// after the flush.
+func TestTheBufferCountsWhatItHolds(t *testing.T) {
+	const ram = 16 << 20
+	g := newMemGovernor(ram, stubRSS(0), nil)
 	r := newRequestEventRecorderV2(2_000, 2000, g)
 	for i := range 20_000 {
-		r.record(requestEventRow{Disposition: dispServed, UA: "agent", Path: fmt.Sprint("/", i)})
+		row := requestEventRow{Disposition: dispServed, UA: "agent", Path: fmt.Sprint("/", i)}
+		if i > 10_000 {
+			row.UA = string(make([]byte, 700))
+		}
+		r.record(row)
 		if i%97 == 0 {
 			require.Equal(t, heldBytes(r), r.reservedBytes)
-			require.EqualValues(t, r.reservedBytes, g.bufferBytes.Load())
+			require.EqualValues(t, max(0, r.reservedBytes-ram/64), g.bufferBytes.Load())
 		}
 	}
+	require.Positive(t, g.bufferBytes.Load(), "precondition")
 	r.drain()
 	require.Zero(t, g.bufferBytes.Load())
 	require.Zero(t, r.reservedBytes)
+}
+
+// Short rows fill the buffer, then wide ones come: dropping the short ones
+// must give back the room they took and not only their strings.
+func TestTheHeapHoldsNoMoreThanTheBufferCounts(t *testing.T) {
+	const ram = 256 << 20
+	g := newMemGovernor(ram, stubRSS(0), nil)
+	r := newRequestEventRecorderV2(200_000, 2000, g)
+	heap := func() int {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int(m.HeapAlloc)
+	}
+	before := heap()
+	for range 200_000 {
+		r.record(served("a", 200))
+	}
+	for range 200_000 {
+		row := served("a", 200)
+		row.UA = string(make([]byte, 1_000))
+		r.record(row)
+	}
+	require.Greater(t, r.every, 1, "precondition")
+	used := heap() - before
+	require.LessOrEqual(t, used, r.reservedBytes+1<<20)
+	require.LessOrEqual(t, float64(r.reservedBytes), requestShareLimit*float64(g.shareBudget)+ram/64)
+	runtime.KeepAlive(r)
 }
 
 // Memory short for other reasons and a nearly empty buffer: there is nothing
@@ -158,7 +299,8 @@ func TestThinningReleasesItsBytes(t *testing.T) {
 func TestMemoryShortElsewhereKeepsTheFloor(t *testing.T) {
 	const ram = 256 << 20
 	const floor = 4 << 20
-	n := requestEventRowBytes(&requestEventRow{Disposition: dispServed})
+	n := requestEventRowBytes(&requestEventRow{Disposition: dispServed}) + 1
+	full := floor / (rowChunk * n) * rowChunk // whole pieces of the buffer
 	for name, short := range map[string]func() *memGovernor{
 		"process over its ceiling": func() *memGovernor { return newMemGovernor(ram, stubRSS(ram), nil) },
 		"others hold the share": func() *memGovernor {
@@ -169,48 +311,91 @@ func TestMemoryShortElsewhereKeepsTheFloor(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRequestEventRecorderV2(200_000, 2000, short())
-			for range floor / n {
+			taken := r.gov.bufferBytes.Load()
+			for range full {
 				r.record(served("", 200))
 			}
 			require.Equal(t, 1, r.every)
-			for range 10 * floor / n {
+			for range 10 * full {
 				r.record(served("", 200))
-				require.LessOrEqual(t, r.reservedBytes, floor+n)
+				require.LessOrEqual(t, r.reservedBytes, floor)
 			}
-			rows, overflow := r.drain()
+			require.Equal(t, taken, r.gov.bufferBytes.Load(), "the floor takes nothing of the share")
+			rows, overflow := drained(r)
 			require.Zero(t, overflow)
 			_, weight := weightOf(rows, is("", 200))
-			require.InEpsilon(t, 11*(floor/n), weight, 0.1)
+			require.InEpsilon(t, 11*full, weight, 0.1)
 		})
 	}
 }
 
-// Request rows leave a part of the governed share to WAF detections and
-// domain health, which are refused past it.
+// After config reloads several apps can be alive, each with a governor of its
+// own. Their floors together stay the process's one floor.
+func TestLiveRecordersDivideTheFloor(t *testing.T) {
+	const ram = 256 << 20
+	var live atomic.Int64
+	var all []*requestEventRecorder
+	for range 4 {
+		r := newRequestEventRecorderV2(200_000, 2000, newMemGovernor(ram, stubRSS(ram), nil))
+		r.shareFloor(&live)
+		all = append(all, r)
+	}
+	fill := func(rs []*requestEventRecorder) (total int) {
+		for _, r := range rs {
+			for range 40_000 {
+				r.record(served("a", 200))
+			}
+			require.Positive(t, held(r))
+			total += r.reservedBytes
+		}
+		return total
+	}
+	require.LessOrEqual(t, fill(all), ram/64)
+
+	// One that is gone gives its part back.
+	all = slices.Clone(all[:1])
+	require.Eventually(t, func() bool { runtime.GC(); return live.Load() == 1 }, 10*time.Second, 10*time.Millisecond)
+	all[0].drain()
+	require.Greater(t, fill(all), ram/64/2)
+}
+
+func TestTheAppsRecorderDividesTheFloor(t *testing.T) {
+	a, err := provisionApp(t, &IngestConfig{URL: "http://127.0.0.1:0", AuthToken: "t", RequestEvents: &RequestEventsConfig{Enabled: true, ModeV2: true}})
+	require.NoError(t, err)
+	require.Same(t, &liveRecorders, a.requestEvents.live)
+	require.Positive(t, liveRecorders.Load())
+}
+
+// Request rows can be thinned, WAF detections and domain health only refused.
+// They get at least the room they had when sampling by memory pressure began
+// at 0.70 of the share: 90,000 requests with 1,000 bytes of strings left room
+// for all of 23,000 detections.
 func TestThinningLeavesRoomForOtherBuffers(t *testing.T) {
 	g := newMemGovernor(256<<20, stubRSS(0), nil)
-	r := newRequestEventRecorderV2(1<<30, 2000, g)
-	row := served("a", 200)
-	row.UA = string(make([]byte, 4096))
-	for range 60_000 {
-		r.record(row)
+	a := &StatsApp{memGov: g, requestEvents: newRequestEventRecorderV2(200_000, 2000, g)}
+	a.cfg.corazaMaxEvents = 1 << 30
+	row := served("", 200)
+	row.UA = string(make([]byte, 1_000))
+	for range 90_000 {
+		a.RecordRequestEvent(row)
+		require.LessOrEqual(t, float64(g.bufferBytes.Load()), 0.7*float64(g.shareBudget))
 	}
-	require.Greater(t, r.every, 1, "precondition")
-	require.LessOrEqual(t, float64(g.bufferBytes.Load()), growthPressureLimit*float64(g.shareBudget)+8192)
-	require.True(t, g.tryReserve(int(0.1*float64(g.shareBudget))))
+	require.Greater(t, a.requestEvents.every, 1, "precondition")
+	ev := corazaDetection{RuleMsg: string(make([]byte, 1_000))}
+	fit := int(0.3*float64(g.shareBudget)) / corazaDetectionBytes(&ev)
+	require.Greater(t, fit, 23_000)
+	for range fit {
+		a.RecordCorazaDetection(ev)
+	}
+	require.Zero(t, a.corazaOverflow)
+	require.LessOrEqual(t, g.bufferBytes.Load(), int64(g.shareBudget))
 
-	// What they take the request rows give up, though the buffer was larger.
-	others := int(0.3 * float64(g.shareBudget))
-	g.bufferBytes.Add(int64(others))
-	for range 60_000 { // the first halvings bring it down
-		r.record(row)
+	// What they take the request rows give up.
+	for range 300_000 {
+		a.RecordRequestEvent(row)
+		require.LessOrEqual(t, g.bufferBytes.Load(), int64(g.shareBudget))
 	}
-	most := int64(0)
-	for range 400_000 {
-		r.record(row)
-		most = max(most, g.bufferBytes.Load())
-	}
-	require.LessOrEqual(t, float64(most), growthPressureLimit*float64(g.shareBudget)+8192)
+	require.LessOrEqual(t, float64(g.bufferBytes.Load()), requestShareLimit*float64(g.shareBudget))
 }
 
 // While the process is short of memory the buffer refills to the size it had
@@ -245,22 +430,34 @@ func TestShortMemoryStopsTheBufferGrowing(t *testing.T) {
 	r.drain()
 	for range 20_000 {
 		r.record(row)
-		require.LessOrEqual(t, r.reservedBytes, int(bufferFloorFraction*ram)+2048)
+		require.LessOrEqual(t, r.reservedBytes, int(bufferFloorFraction*ram))
 	}
 }
 
-// The Abuse Monitor looks for each of its own test requests.
-func TestTestRequestsAreNeverThinned(t *testing.T) {
-	r := newRequestEventRecorderV2(1_000, 2000, nil)
-	for i := range 50_000 {
-		row := served("a", 200)
-		row.TestRequest = i%1_000 == 0
-		r.record(row)
+// The Abuse Monitor looks for each of its own test requests, also past the
+// number from which other rows are sampled.
+func TestTestRequestsAreNeverSampled(t *testing.T) {
+	for name, c := range map[string]struct {
+		r    *requestEventRecorder
+		disp string
+	}{
+		"thinned": {newRequestEventRecorderV2(1_000, 2000, nil), dispServed},
+		"blocked": {newRequestEventRecorderV2(1<<30, 100, nil), dispWafBlocked},
+		"legacy":  {newRequestEventRecorder(1<<30, 100, nil), dispServed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for i := range 50_000 {
+				row := served("a", 200)
+				row.Disposition, row.TestRequest = c.disp, i%1_000 == 0
+				c.r.record(row)
+			}
+			rows, _ := drained(c.r)
+			require.Less(t, len(rows), 10_000, "precondition")
+			n, weight := weightOf(rows, func(x requestEventRow) bool { return x.TestRequest })
+			require.Equal(t, 50, n)
+			require.EqualValues(t, 50, weight)
+		})
 	}
-	rows, _ := r.drain()
-	n, weight := weightOf(rows, func(x requestEventRow) bool { return x.TestRequest })
-	require.Equal(t, 50, n)
-	require.EqualValues(t, 50, weight)
 }
 
 // A blocked flood is sampled by number already: its rows weigh what both
@@ -274,7 +471,7 @@ func TestThinningOnTopOfTheBlockedSampler(t *testing.T) {
 		}
 	}
 	require.GreaterOrEqual(t, r.every, 16, "precondition")
-	rows, _ := r.drain()
+	rows, _ := drained(r)
 	_, ok := weightOf(rows, is("ok", 200))
 	_, blocked := weightOf(rows, is("blocked", 403))
 	require.InEpsilon(t, 60_000, ok, 0.2)
@@ -289,27 +486,46 @@ func TestThinningOnTopOfTheBlockedSampler(t *testing.T) {
 		r.record(requestEventRow{V2: true, Disposition: dispWafBlocked, ClientIP: "blocked", Status: 403})
 	}
 	require.Equal(t, 2, r.every, "precondition")
-	rows, _ = r.drain()
+	rows, _ = drained(r)
 	_, blocked = weightOf(rows, is("blocked", 403))
 	require.InEpsilon(t, 40_000, blocked, 0.05)
 }
 
-// SampleRate is 16 bits on the wire. At the last rate it can hold a row that
-// doesn't fit is refused and counted.
+// SampleRate is 16 bits on the wire. Near the largest it can hold, rows still
+// weigh what they stand for, and at the last thinning rate a row that doesn't
+// fit is refused and counted.
 func TestThinningStopsAtTheLargestRate(t *testing.T) {
-	require.Equal(t, uint16(65535), doubled(40_000))
-	require.Equal(t, uint16(65534), doubled(32_767))
+	for _, rate := range []int{2, 1_000, 32_767, 32_768, 50_000, 65_535} {
+		total := 0
+		for i := range 40_000 {
+			if keep, doubled := halveRow(rate, i%2 == 0); keep {
+				require.LessOrEqual(t, doubled, 65_535)
+				total += doubled
+			}
+		}
+		require.InEpsilon(t, 40_000*rate, total, 0.05, "%d", rate)
+	}
 	r := newRequestEventRecorderV2(1, 2000, nil)
 	r.every = maxEvery / 2
 	for range 100 * maxEvery {
 		r.record(served("a", 200))
 	}
 	require.Equal(t, maxEvery, r.every)
-	rows, overflow := r.drain()
+	rows, overflow := drained(r)
 	require.Positive(t, overflow)
-	require.LessOrEqual(t, len(rows), 2)
+	require.Len(t, rows, 1)
+	require.Equal(t, uint16(maxEvery), rows[0].SampleRate)
+
+	// Both rates together go no further either.
+	r = newRequestEventRecorderV2(1_000, 1<<30, nil)
+	r.every, r.seenBlocked = maxEvery, 10<<30
+	for range 3_000_000 {
+		r.record(requestEventRow{V2: true, Disposition: dispWafBlocked})
+	}
+	rows, _ = drained(r)
+	require.InDelta(t, 46, len(rows), 35)
 	for _, x := range rows {
-		require.Equal(t, uint16(maxEvery), x.SampleRate)
+		require.Equal(t, uint16(65_535), x.SampleRate)
 	}
 }
 
@@ -334,7 +550,7 @@ func TestConcurrentDrainsWhileThinning(t *testing.T) {
 			running = false
 		default:
 		}
-		rows, overflow := r.drain()
+		rows, overflow := drained(r)
 		require.Zero(t, overflow)
 		n, weight := weightOf(rows, is("a", 200))
 		require.Equal(t, len(rows), n)
@@ -510,19 +726,19 @@ func BenchmarkRequestEventRecord(b *testing.B) {
 	}
 	// What a request that halves holds the lock for.
 	b.Run("step", func(b *testing.B) {
-		rows := make([]requestEventRow, 200_000)
-		w, at := 0, len(rows)
+		rows := make(requestEventRows, 200_000/rowChunk)
+		w, at := 0, 0
 		for i := 0; i < b.N; i++ {
-			if at+thinStep > len(rows) {
+			if at == 0 {
 				b.StopTimer()
 				for i := range rows {
-					rows[i] = row
+					rows[i] = slices.Repeat([]requestEventRow{row}, rowChunk)
 				}
-				w, at = 0, 0
+				w = 0
 				b.StartTimer()
 			}
-			w, _ = thinRows(rows, w, at, at+thinStep)
-			at += thinStep
+			w, _ = thinRows(rows, w, at, at+rowChunk, 1<<30)
+			at = (at + rowChunk) % (len(rows) * rowChunk)
 		}
 	})
 }

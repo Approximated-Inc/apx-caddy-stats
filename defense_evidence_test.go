@@ -100,7 +100,7 @@ func TestDefenseEvidenceOuterCloneCapture(t *testing.T) {
 		for k := range a.countersSnapshot() {
 			require.Equal(t, exempt, k.DefenseExempt)
 		}
-		rows, _ := a.requestEvents.drain()
+		rows, _ := drained(a.requestEvents)
 		require.Len(t, rows, 1)
 		require.Equal(t, exempt, rows[0].DefenseExempt)
 		require.Equal(t, map[bool]int{true: 0, false: 1}[exempt], len(a.challengeSnapshot()))
@@ -206,7 +206,7 @@ func TestDefenseEvidenceHolderOnlyAndMissingSnapshot(t *testing.T) {
 	for k := range a.countersSnapshot() {
 		require.False(t, k.DefenseExempt)
 	}
-	rows, _ := a.requestEvents.drain()
+	rows, _ := drained(a.requestEvents)
 	require.Len(t, rows, 1)
 	require.False(t, rows[0].DefenseExempt)
 }
@@ -412,7 +412,7 @@ SecRule REQUEST_URI "@unconditionalMatch" "id:949110,phase:2,deny,status:403,log
 						require.Equal(t, OriginClusterBlocked, k.Origin)
 					}
 				}
-				rows, _ := a.requestEvents.drain()
+				rows, _ := drained(a.requestEvents)
 				require.Len(t, rows, 1)
 				require.Equal(t, tc.http, rows[0].DefenseExempt)
 			})

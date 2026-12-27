@@ -122,7 +122,7 @@ func TestEncodeBatch_RequestEventsStrictUTF8(t *testing.T) {
 	v2.UA = "sentinel café\xff \"\\\t\n東京 \xe2\x82 🚀"
 	rows = append(rows, v2)
 
-	body, err := encodeBatch(42, 28_333_333, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
+	body, err := encodeBatch(42, 28_333_333, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, pieces(rows))
 	require.NoError(t, err)
 	gz, err := gzip.NewReader(bytes.NewReader(body))
 	require.NoError(t, err)

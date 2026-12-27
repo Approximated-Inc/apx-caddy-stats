@@ -203,18 +203,18 @@ const groupBufMax = 256 << 10
 // are packed in IP order. Only an IP too large for one part is cut, by
 // time. A group up to groupBufMax is encoded once into a reused buffer; a
 // larger one is measured row by row first, so no large group is held.
-func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
-	idx := make([]int32, len(rows))
+func (w *partWriter) writeEventsByIP(ps uint32, rows requestEventRows) error {
+	idx := make([]int32, rows.len())
 	for i := range idx {
 		idx[i] = int32(i)
 	}
-	sort.SliceStable(idx, func(a, b int) bool { return rows[idx[a]].ClientIP < rows[idx[b]].ClientIP })
+	sort.SliceStable(idx, func(a, b int) bool { return rows.at(int(idx[a])).ClientIP < rows.at(int(idx[b])).ClientIP })
 	limit := min(w.cut.raw, w.cut.gz-gzipSlack)
 	var group, scratch bytes.Buffer
 	for start := 0; start < len(idx); {
-		ip := rows[idx[start]].ClientIP
+		ip := rows.at(int(idx[start])).ClientIP
 		end := start + 1
-		for end < len(idx) && rows[idx[end]].ClientIP == ip {
+		for end < len(idx) && rows.at(int(idx[end])).ClientIP == ip {
 			end++
 		}
 		g := idx[start:end]
@@ -222,7 +222,7 @@ func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
 		group.Reset()
 		n := 0
 		for ; n < len(g) && group.Len() <= groupBufMax; n++ {
-			if err := encodeRequestEventRow(&group, ps, rows[g[n]]); err != nil {
+			if err := encodeRequestEventRow(&group, ps, *rows.at(int(g[n]))); err != nil {
 				return err
 			}
 		}
@@ -239,7 +239,7 @@ func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
 				break
 			}
 			scratch.Reset()
-			if err := encodeRequestEventRow(&scratch, ps, rows[i]); err != nil {
+			if err := encodeRequestEventRow(&scratch, ps, *rows.at(int(i))); err != nil {
 				return err
 			}
 			size += scratch.Len()
@@ -263,7 +263,7 @@ func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
 			w.hold = alone
 		}
 		for _, i := range g {
-			if err := encodeRequestEventRow(w, ps, rows[i]); err != nil {
+			if err := encodeRequestEventRow(w, ps, *rows.at(int(i))); err != nil {
 				w.hold = false
 				return err
 			}
@@ -278,7 +278,7 @@ func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
 // limit is passed. It writes row by row, as the part does: gzip output can
 // depend on the sizes of the writes, and the same writes give the part's
 // exact size.
-func (w *partWriter) fitsAlone(ps uint32, rows []requestEventRow, g []int32) (bool, error) {
+func (w *partWriter) fitsAlone(ps uint32, rows requestEventRows, g []int32) (bool, error) {
 	var c countWriter
 	if w.measure == nil {
 		w.measure = gzip.NewWriter(&c)
@@ -289,7 +289,7 @@ func (w *partWriter) fitsAlone(ps uint32, rows []requestEventRow, g []int32) (bo
 	var row bytes.Buffer
 	for _, i := range g {
 		row.Reset()
-		if err := encodeRequestEventRow(&row, ps, rows[i]); err != nil {
+		if err := encodeRequestEventRow(&row, ps, *rows.at(int(i))); err != nil {
 			return false, err
 		}
 		if raw += row.Len(); raw > w.cut.raw || c.n > w.cut.gz {

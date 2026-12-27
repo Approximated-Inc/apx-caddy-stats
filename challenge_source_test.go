@@ -624,7 +624,7 @@ func TestEncodeFailureHandsLossBack(t *testing.T) {
 	defer srv.Close()
 	a := newTestApp(t, srv.URL, "key")
 	old := encodeBatchFn
-	encodeBatchFn = func(parts batchParts, ps, ts uint32, snap map[Key]*Counter, uniq map[uniqueKey]map[uint64]struct{}, sni map[L4SniKey]*l4SniCounter, ip l4IpSnap, fp map[fingerprintKey]*fingerprintCounter, fpIP map[fingerprintIpKey]*fingerprintCounter, cz []corazaDetection, ch map[challengeAttemptKey]uint64, ev map[edgeVerifyAttemptKey]uint64, re []requestEventRow, bl ...map[l4BlockKey]uint64) ([]batchPart, error) {
+	encodeBatchFn = func(parts batchParts, ps, ts uint32, snap map[Key]*Counter, uniq map[uniqueKey]map[uint64]struct{}, sni map[L4SniKey]*l4SniCounter, ip l4IpSnap, fp map[fingerprintKey]*fingerprintCounter, fpIP map[fingerprintIpKey]*fingerprintCounter, cz []corazaDetection, ch map[challengeAttemptKey]uint64, ev map[edgeVerifyAttemptKey]uint64, re requestEventRows, bl ...map[l4BlockKey]uint64) ([]batchPart, error) {
 		return nil, context.Canceled
 	}
 	t.Cleanup(func() { encodeBatchFn = old })

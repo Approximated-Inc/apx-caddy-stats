@@ -67,10 +67,10 @@ func serveTagged(t *testing.T, key string, modeV2 bool, tags ...string) visitorT
 	})))
 	res.counters = a.counterCount()
 	res.uniques = a.uniqueHashTotal()
-	rows, overflow := a.requestEvents.drain()
+	rows, overflow := drained(a.requestEvents)
 	require.Zero(t, overflow)
 	res.rows = rows
-	body, err := encodeBatch(42, 0, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
+	body, err := encodeBatch(42, 0, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, pieces(rows))
 	require.NoError(t, err)
 	for _, line := range strings.Split(strings.TrimSpace(gunzipString(t, body)), "\n") {
 		if line == "" {
