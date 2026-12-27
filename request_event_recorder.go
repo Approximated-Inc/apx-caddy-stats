@@ -21,9 +21,11 @@ import (
 //
 // Cap: once len(rows) reaches maxRows, kept rows are dropped and counted
 // in overflow. drain swaps out the rows and resets seen + overflow for the
-// next window. A refusal cuts every visitor by time: the rows held are the
-// window's first ones. So drain marks each row of a window with overflow
-// (WindowRefused). Sampling is no refusal: a sampled row carries its weight.
+// next window. A refusal can leave a visitor's early rows without the later
+// ones, so drain marks each row of a window with overflow (WindowRefused,
+// RefusedOK). At the row cap every later row is refused. Near a memory
+// limit a later row can still fit. Sampling is no refusal: a sampled row
+// carries its weight.
 type requestEventRecorder struct {
 	mu        sync.Mutex
 	rows      []requestEventRow
@@ -31,6 +33,10 @@ type requestEventRecorder struct {
 	threshold int    // sample-under-load: emits/window above this -> sample
 	seen      int    // emits considered this window
 	overflow  uint64 // kept rows dropped at cap this window
+	// lost counts this window's requests from its first refused row on that
+	// have no row: refused, or skipped by sampling (their sampled row may
+	// have been refused). lostOK is the part not answered with a 4xx.
+	lost, lostOK uint64
 
 	// gov, when set, byte-bounds the buffer: every kept row reserves its
 	// approximate size via tryReserve (reject -> drop + overflow) and the
@@ -118,9 +124,7 @@ func (r *requestEventRecorder) record(row requestEventRow) {
 	}
 	keep, rate := sampleDecision(r.seen, factor)
 	r.seen++
-	if keep {
-		r.appendLocked(row, rate)
-	}
+	r.keepOrSkipLocked(&row, keep, rate)
 }
 
 // recordV2Locked applies disposition-aware sampling. Caller holds r.mu.
@@ -136,9 +140,7 @@ func (r *requestEventRecorder) recordV2Locked(row requestEventRow) {
 		}
 		keep, rate := sampleDecision(r.seen, factor)
 		r.seen++
-		if keep {
-			r.appendLocked(row, rate)
-		}
+		r.keepOrSkipLocked(&row, keep, rate)
 		return
 	}
 
@@ -155,8 +157,21 @@ func (r *requestEventRecorder) recordV2Locked(row requestEventRow) {
 	}
 	keep, rate := sampleDecision(r.seenBlocked, factor)
 	r.seenBlocked++
+	r.keepOrSkipLocked(&row, keep, rate)
+}
+
+func (r *requestEventRecorder) keepOrSkipLocked(row *requestEventRow, keep bool, rate uint16) {
 	if keep {
 		r.appendLocked(row, rate)
+	} else if r.overflow > 0 {
+		r.loseLocked(row)
+	}
+}
+
+func (r *requestEventRecorder) loseLocked(row *requestEventRow) {
+	r.lost++
+	if row.Status < 400 || row.Status > 499 {
+		r.lostOK++
 	}
 }
 
@@ -174,44 +189,46 @@ func sampleDecision(seen, factor int) (keep bool, rate uint16) {
 
 // appendLocked stamps SampleRate and appends row, honoring the row cap and
 // the governor byte budget. Caller holds r.mu.
-func (r *requestEventRecorder) appendLocked(row requestEventRow, rate uint16) {
+func (r *requestEventRecorder) appendLocked(row *requestEventRow, rate uint16) {
 	if len(r.rows) >= r.maxRows {
 		r.overflow++
+		r.loseLocked(row)
 		return
 	}
 	if r.gov != nil {
-		n := requestEventRowBytes(&row)
+		n := requestEventRowBytes(row)
 		if !r.gov.tryReserve(n) {
 			r.overflow++
+			r.loseLocked(row)
 			return
 		}
 		r.reservedBytes += n
 	}
 	row.SampleRate = rate
-	r.rows = append(r.rows, row)
+	r.rows = append(r.rows, *row)
 }
 
 // drain swaps out the accumulated rows, releases this window's governor
-// reservation, and resets the window (seen and overflow back to zero),
-// returning the rows plus this window's overflow. With overflow it marks
-// every row, outside the lock.
+// reservation, and resets the window's counters, returning the rows plus this
+// window's overflow. With overflow it marks every row, outside the lock.
 func (r *requestEventRecorder) drain() ([]requestEventRow, uint64) {
-	rows, overflow := r.take()
+	rows, overflow, lost, lostOK := r.take()
 	if overflow > 0 {
-		refused := uint32(min(overflow, math.MaxUint32))
+		n, ok := clampUint32(lost), clampUint32(lostOK)
 		for i := range rows {
-			rows[i].WindowRefused = refused
+			rows[i].WindowRefused, rows[i].RefusedOK = n, ok
 		}
 	}
 	return rows, overflow
 }
 
-func (r *requestEventRecorder) take() ([]requestEventRow, uint64) {
+func clampUint32(n uint64) uint32 { return uint32(min(n, math.MaxUint32)) }
+
+func (r *requestEventRecorder) take() (rows []requestEventRow, overflow, lost, lostOK uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	rows := r.rows
-	overflow := r.overflow
+	rows, overflow, lost, lostOK = r.rows, r.overflow, r.lost, r.lostOK
 	if r.gov != nil && r.reservedBytes > 0 {
 		r.gov.release(r.reservedBytes)
 	}
@@ -219,6 +236,6 @@ func (r *requestEventRecorder) take() ([]requestEventRow, uint64) {
 	r.rows = nil
 	r.seen = 0
 	r.seenBlocked = 0
-	r.overflow = 0
-	return rows, overflow
+	r.overflow, r.lost, r.lostOK = 0, 0, 0
+	return rows, overflow, lost, lostOK
 }
