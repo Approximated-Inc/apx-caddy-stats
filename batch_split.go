@@ -83,6 +83,7 @@ type partWriter struct {
 	cur        batchPart
 	parts      []batchPart
 	hold       bool // inside a group cutBefore made room for: never cut
+	measure    *gzip.Writer
 }
 
 func newPartWriter(cut, abort batchLimits) *partWriter {
@@ -178,12 +179,8 @@ func (w *partWriter) close() error {
 	return nil
 }
 
-// finish closes the last part and returns the parts last first. The encoder
-// writes what the central decision and the detectors read after the
-// counters and uniques, so shipping the tail first keeps that evidence when
-// later parts are lost: domain health and node state, layer 4 blocks,
-// request events, edge verify, challenge loss and attempts, WAF detections,
-// TLS fingerprints, layer 4 traffic, then uniques and counters.
+// finish closes the last part and returns the parts in the order written,
+// which is the order they ship (see encodeRowsTo).
 func (w *partWriter) finish() ([]batchPart, error) {
 	if err := w.close(); err != nil {
 		return nil, err
@@ -252,10 +249,18 @@ func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
 				return err
 			}
 			w.hold = true
-		} else if err := w.cutBefore(w.cut.raw + 1); err != nil {
-			// Maybe too large for any part: it starts one of its own and is
-			// cut only where a part could hold no more by either limit.
-			return err
+		} else {
+			// Too large to share a part: it starts one of its own. If it fits
+			// one alone by the app's real limits it is held whole there;
+			// otherwise it is cut only where a part can hold no more.
+			alone, err := w.fitsAlone(ps, rows, g)
+			if err != nil {
+				return err
+			}
+			if err := w.cutBefore(w.cut.raw + 1); err != nil {
+				return err
+			}
+			w.hold = alone
 		}
 		for _, i := range g {
 			if err := encodeRequestEventRow(w, ps, rows[i]); err != nil {
@@ -267,6 +272,41 @@ func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
 	}
 	return nil
 }
+
+// fitsAlone reports whether rows g, alone in a part, fit both limits: it
+// compresses them as that part would, into a counter, stopping once either
+// limit is passed. A part's gzip stream is the same for the same bytes
+// however they are written, so the count is the part's exact size.
+func (w *partWriter) fitsAlone(ps uint32, rows []requestEventRow, g []int32) (bool, error) {
+	var c countWriter
+	if w.measure == nil {
+		w.measure = gzip.NewWriter(&c)
+	} else {
+		w.measure.Reset(&c)
+	}
+	raw := 0
+	var row bytes.Buffer
+	for _, i := range g {
+		row.Reset()
+		if err := encodeRequestEventRow(&row, ps, rows[i]); err != nil {
+			return false, err
+		}
+		if raw += row.Len(); raw > w.cut.raw || c.n > w.cut.gz {
+			return false, nil
+		}
+		if _, err := w.measure.Write(row.Bytes()); err != nil {
+			return false, err
+		}
+	}
+	if err := w.measure.Close(); err != nil {
+		return false, err
+	}
+	return c.n <= w.cut.gz, nil
+}
+
+type countWriter struct{ n int }
+
+func (c *countWriter) Write(p []byte) (int, error) { c.n += len(p); return len(p), nil }
 
 // errIngestTooLarge is the app's 413: it stored nothing from the body.
 var errIngestTooLarge = errors.New("ingest 413")

@@ -53,6 +53,7 @@ type limitBody struct {
 	gz, raw, rows int
 	types         map[string]int
 	body          []byte // inflated, only with keep
+	post          int    // which POST stored it
 }
 
 func newLimitIngest(t *testing.T, maxBody, maxRaw int) *limitIngest {
@@ -100,7 +101,7 @@ func (f *limitIngest) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	b := limitBody{gz: len(body), raw: len(raw), types: map[string]int{}}
+	b := limitBody{gz: len(body), raw: len(raw), types: map[string]int{}, post: n}
 	if f.keep {
 		b.body = raw
 	}
@@ -345,22 +346,36 @@ func TestTooLargeBodyIsHalvedUntilItFits(t *testing.T) {
 	require.Positive(t, f.refused)
 }
 
-// One row too large alone is dropped and counted, with the parts after it
-// (here none hold rows); the rows before it arrive.
-func TestTooLargeSingleRowIsDroppedAlone(t *testing.T) {
-	smallParts(t, 32<<10)
-	f := newLimitIngest(t, 64<<10, appMaxRaw)
-	a := floodApp(t, f.srv.URL)
-	recordWireFlood(a, 200)
+// A row too large for any body (possible only with a fake limit this
+// small: the plugin bounds every field far under 16 MiB) is halved down to
+// itself and lost with every part after it. The rows before it arrive, and
+// only the refused row is counted as too large.
+func TestTooLargeRowLosesItselfAndTheRest(t *testing.T) {
 	rng := rand.New(rand.NewSource(7))
 	huge := make([]byte, 200<<10)
 	for i := range huge {
 		huge[i] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_"[rng.Intn(64)]
 	}
-	big := floodRow(201, 201, rng, "huge")
-	big.Path = "/" + string(huge)
-	a.RecordRequestEvent(big)
-	a.flushBatch(0, false)
-	require.EqualValues(t, 1, a.Dropped())
-	require.Equal(t, 200, f.rowsOnce(t))
+	for name, tc := range map[string]struct {
+		ip              string
+		arrive, dropped int
+	}{
+		"last in ship order":  {ip: "2001:db8::4", arrive: 200, dropped: 1},
+		"first in ship order": {ip: "0.0.0.1", arrive: 0, dropped: 201},
+	} {
+		t.Run(name, func(t *testing.T) {
+			smallParts(t, 32<<10)
+			f := newLimitIngest(t, 64<<10, appMaxRaw)
+			a := floodApp(t, f.srv.URL)
+			recordWireFlood(a, 200)
+			big := floodRow(201, 201, rng, "huge")
+			big.Path, big.ClientIP = "/"+string(huge), tc.ip
+			a.RecordRequestEvent(big)
+			before := counterValue(metricTooLargeRows)
+			a.flushBatch(0, false)
+			require.EqualValues(t, tc.dropped, a.Dropped())
+			require.Equal(t, tc.arrive, f.rowsOnce(t))
+			require.Equal(t, before+1, counterValue(metricTooLargeRows))
+		})
+	}
 }

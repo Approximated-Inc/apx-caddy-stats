@@ -2,11 +2,13 @@ package apxstats
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math/rand"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,30 +17,33 @@ import (
 )
 
 // arrivedRows is what an ingest received, per client IP: request ids,
-// solved passes, and rows that could speak against the IP (failed
-// challenges and WAF detections).
+// solved passes, challenge answers, pages shown, and rows that could speak
+// against the IP (failed challenges and WAF detections).
 type arrivedRows struct {
 	events  map[string]map[string]int // ip -> request id -> times received
 	passes  map[string]bool
+	answers map[string]map[string]bool // ip -> non-page outcome
+	pages   map[string]int
 	against map[string]int
-	rows    map[string]bool // every distinct row
+	rows    map[string]int // every row, with how often it arrived
 }
 
 func readArrived(t *testing.T, raws [][]byte) arrivedRows {
 	t.Helper()
-	got := arrivedRows{events: map[string]map[string]int{}, passes: map[string]bool{}, against: map[string]int{}, rows: map[string]bool{}}
+	got := arrivedRows{events: map[string]map[string]int{}, passes: map[string]bool{}, answers: map[string]map[string]bool{}, pages: map[string]int{}, against: map[string]int{}, rows: map[string]int{}}
 	for _, raw := range raws {
 		for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
 			if len(line) == 0 {
 				continue
 			}
-			got.rows[string(line)] = true
+			got.rows[string(line)]++
 			var r struct {
 				Type      string `json:"_type"`
 				ClientIP  string `json:"client_ip"`
 				IP        string `json:"ip"`
 				RequestID string `json:"request_id"`
 				Outcome   string `json:"outcome"`
+				Source    string `json:"source"`
 			}
 			require.NoError(t, json.Unmarshal(line, &r))
 			switch r.Type {
@@ -48,11 +53,19 @@ func readArrived(t *testing.T, raws [][]byte) arrivedRows {
 				}
 				got.events[r.ClientIP][r.RequestID]++
 			case "challenge_attempt":
-				if r.Outcome == "passed" {
+				switch {
+				case isChallengePageOutcome(r.Outcome, r.Source):
+					got.pages[r.IP]++
+					continue
+				case strings.HasPrefix(r.Outcome, "passed"):
 					got.passes[r.IP] = true
-				} else {
+				default:
 					got.against[r.IP]++
 				}
+				if got.answers[r.IP] == nil {
+					got.answers[r.IP] = map[string]bool{}
+				}
+				got.answers[r.IP][r.Outcome] = true
 			case "coraza_detection":
 				got.against[r.ClientIP]++
 			}
@@ -62,10 +75,18 @@ func readArrived(t *testing.T, raws [][]byte) arrivedRows {
 }
 
 // requireNoIPLooksWorse checks the rule: an IP with any request event,
-// failed challenge or detection delivered has all its request events
-// delivered and, if it solved a challenge, its pass.
-func requireNoIPLooksWorse(t *testing.T, events map[string]map[string]bool, passes map[string]bool, got arrivedRows) {
+// failed challenge or detection delivered has its solved pass delivered; one
+// with any request event delivered has all of them; one with a page shown
+// delivered has every answer it gave delivered (an answer erases a page).
+func requireNoIPLooksWorse(t *testing.T, events map[string]map[string]bool, passes map[string]bool, answers map[string]map[string]bool, got arrivedRows) {
 	t.Helper()
+	for ip, want := range answers {
+		if got.pages[ip] > 0 {
+			for outcome := range want {
+				require.True(t, got.answers[ip][outcome], "ip %q: a page arrived without its %s", ip, outcome)
+			}
+		}
+	}
 	for ip, want := range events {
 		if ip == "" {
 			continue // no IP: no reader judges these rows by visitor
@@ -133,9 +154,13 @@ func noWorseRun(t *testing.T, seed int64) (st noWorseStats) {
 		}
 		return 0
 	}
-	f.stored = func(int) {
+	late := map[int]bool{}
+	f.stored = func(n int) {
 		mu.Lock()
 		x := faults.Float64()
+		if x < slow {
+			late[n] = true
+		}
 		mu.Unlock()
 		if x < slow {
 			time.Sleep(60 * time.Millisecond) // past the client timeout: stored, then retried
@@ -144,7 +169,14 @@ func noWorseRun(t *testing.T, seed int64) (st noWorseStats) {
 	a := floodApp(t, f.srv.URL)
 	a.client.Timeout = 40 * time.Millisecond
 
-	events, passes := map[string]map[string]bool{}, map[string]bool{}
+	events, passes, answers := map[string]map[string]bool{}, map[string]bool{}, map[string]map[string]bool{}
+	answer := func(ip, outcome string) {
+		a.RecordChallengeAttempt(challengeAttemptKey{vhost: "v", ip: ip, outcome: outcome, source: "automatic"})
+		if answers[ip] == nil {
+			answers[ip] = map[string]bool{}
+		}
+		answers[ip][outcome] = true
+	}
 	seq := 0
 	for i := range 20 + rng.Intn(130) {
 		ip := fmt.Sprintf("10.9.%d.%d", i/250, i%250)
@@ -166,11 +198,14 @@ func noWorseRun(t *testing.T, seed int64) (st noWorseStats) {
 			events[ip][r.RequestID] = true
 		}
 		if ip != "" && rng.Intn(3) == 0 {
-			a.RecordChallengeAttempt(challengeAttemptKey{vhost: "v", ip: ip, outcome: "passed", source: "automatic"})
+			answer(ip, []string{"passed", "passed_recently", "passed_fallback"}[rng.Intn(3)])
 			passes[ip] = true
 		}
 		if ip != "" && rng.Intn(4) == 0 {
-			a.RecordChallengeAttempt(challengeAttemptKey{vhost: "v", ip: ip, outcome: "failed", source: "automatic"})
+			answer(ip, []string{"failed", "failed_render_pixel"}[rng.Intn(2)])
+		}
+		if ip != "" && rng.Intn(3) == 0 {
+			a.RecordChallengeAttempt(challengeAttemptKey{vhost: "v", ip: ip, outcome: "issued_document", source: "automatic"})
 		}
 		if ip != "" && rng.Intn(4) == 0 {
 			a.RecordCorazaDetection(corazaDetection{TsUnixSec: uint32(floodTsMs / 1000), VhostID: 3, RuleID: 942100, Severity: "CRITICAL", TxID: fmt.Sprint(seq), ClientIP: ip})
@@ -199,10 +234,35 @@ func noWorseRun(t *testing.T, seed int64) (st noWorseStats) {
 		a.dropRows(j.lose(domainHealthDropDelivery), "", err)
 	}
 
+	f.srv.Close() // waits for late answers still running
+	mu.Lock()
+	defer mu.Unlock()
 	got := readArrived(t, f.raws())
-	requireNoIPLooksWorse(t, events, passes, got)
+	requireNoIPLooksWorse(t, events, passes, answers, got)
+	// Every row recorded arrived or was counted as dropped, exactly. A row
+	// may arrive twice, or arrive and be counted as dropped, only if a body
+	// holding it was stored and then answered past the client timeout (as
+	// on main, the plugin cannot tell that body was stored).
+	lateRows := map[string]bool{}
+	for _, b := range f.bodies() {
+		if late[b.post] {
+			for _, line := range bytes.Split(bytes.TrimSpace(b.body), []byte("\n")) {
+				lateRows[string(line)] = true
+			}
+		}
+	}
+	for row, n := range got.rows {
+		if n > 1 {
+			require.True(t, lateRows[row], "a row arrived %d times without a late answer: %s", n, row)
+		}
+	}
 	require.LessOrEqual(t, len(got.rows), total)
-	require.GreaterOrEqual(t, uint64(len(got.rows))+a.Dropped(), uint64(total), "a row lost without being counted")
+	never := uint64(total - len(got.rows))
+	require.GreaterOrEqual(t, a.Dropped(), never, "a row lost without being counted")
+	require.LessOrEqual(t, a.Dropped()-never, uint64(len(lateRows)), "a row counted as dropped that arrived")
+	if len(late) == 0 {
+		require.Equal(t, never, a.Dropped())
+	}
 	if counterValue(metricSplitBodies) > halvedBefore {
 		st.halved++
 	}
@@ -290,7 +350,7 @@ func TestSolvedPassShipsBeforeTheErrors(t *testing.T) {
 	require.Len(t, bodies, 1)
 	require.Equal(t, 1, bodies[0].types["challenge_attempt"], "the pass ships first")
 	got := readArrived(t, f.raws())
-	requireNoIPLooksWorse(t, map[string]map[string]bool{"203.0.113.50": events}, map[string]bool{"203.0.113.50": true}, got)
+	requireNoIPLooksWorse(t, map[string]map[string]bool{"203.0.113.50": events}, map[string]bool{"203.0.113.50": true}, nil, got)
 	require.EqualValues(t, 92_051-bodies[0].rows, a.Dropped(), "the refused body and the rest are counted")
 }
 
@@ -454,6 +514,9 @@ func TestFinalFlushShipsBeforePartsPutBack(t *testing.T) {
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
+	// A slow final encode: the flush Stop cut short must still wait for it.
+	testHookFinalDrain = func() { time.Sleep(300 * time.Millisecond) }
+	t.Cleanup(func() { testHookFinalDrain = nil })
 	a := newTestApp(t, f.srv.URL, "key")
 	realisticShutdownConfig(a)
 	defer finishShipper(t, a)
@@ -578,18 +641,161 @@ func TestDetectionsShipAfterChallengeRows(t *testing.T) {
 	smallParts(t, 2<<10)
 	f := newLimitIngest(t, appMaxBody, appMaxRaw)
 	a := floodApp(t, f.srv.URL)
+	a.cfg.fingerprintMaxKeys, a.cfg.fingerprintIpMaxKeys = 1_000, 1_000
+	a.fpMap, a.fpIpMap = map[fingerprintKey]*fingerprintCounter{}, map[fingerprintIpKey]*fingerprintCounter{}
+	a.cfg.l4SniMaxKeys = 1_000
 	rng := rand.New(rand.NewSource(16))
 	for i := range 30 {
 		ip := fmt.Sprintf("10.1.0.%d", i)
 		a.RecordChallengeAttempt(challengeAttemptKey{vhost: "v", ip: ip, outcome: "passed", source: "automatic"})
 		a.RecordCorazaDetection(corazaDetection{TsUnixSec: uint32(floodTsMs / 1000), VhostID: 3, RuleID: 942100, Severity: "CRITICAL", TxID: fmt.Sprint(i), ClientIP: ip})
-		r := floodRow(i+1, 30, rng, "ua")
-		r.ClientIP = ip
-		a.RecordRequestEvent(r)
+		a.RecordFingerprint(fmt.Sprintf("%032x", i), fmt.Sprintf("t13d1516h2_%012x_%012x", i, i), ip)
+		a.RecordL4Ip(ip, "example.test")
+		a.Record(Key{VhostID: uint32(i + 1), Status: 200, Method: "GET"}, CounterDelta{BytesIn: 1})
+		for k := range 4 {
+			r := floodRow(4*i+k+1, 120, rng, "ua")
+			r.ClientIP = ip
+			a.RecordRequestEvent(r)
+		}
 	}
 	a.flushBatch(0, false)
 	require.Zero(t, a.Dropped())
 	bodies := f.bodies()
 	require.Greater(t, bodies[1].types["challenge_attempt"], 0, "precondition: challenge rows fill more than one part")
+	kinds, events := map[string]bool{}, 0
+	for _, b := range bodies {
+		for k := range b.types {
+			kinds[k] = true
+		}
+		if b.types["request_event"] > 0 {
+			events++
+		}
+	}
+	require.Greater(t, events, 1, "precondition: events fill more than one part")
+	for _, k := range []string{"counter", "coraza_detection", "l4_fingerprint", "l4_fingerprint_ip", "l4_ip_sni"} {
+		require.True(t, kinds[k], "precondition: a %s row", k)
+	}
 	requireShipOrder(t, bodies)
+}
+
+// A split flush writes solved passes, then the other answers, then the
+// pages shown, so a lost part never leaves a page without the answer that
+// erases it, or a failure without the pass.
+func TestChallengeAnswersShipBeforePages(t *testing.T) {
+	smallParts(t, 2<<10)
+	a := floodApp(t, "http://not-used.invalid")
+	outcomes := []string{"issued_document", "issued_other", "not_shown_api", "passed", "passed_recently", "passed_fallback", "passed_recently_fallback", "failed", "failed_render_pixel", "issued"}
+	for i := range 40 {
+		for _, o := range outcomes {
+			a.RecordChallengeAttempt(challengeAttemptKey{vhost: "v", ip: fmt.Sprintf("10.2.0.%d", i), outcome: o, source: "automatic"})
+		}
+	}
+	parts, _, health, ok := a.drainAndEncodeParts(false)
+	require.True(t, ok)
+	t.Cleanup(func() { health.release() })
+	require.Greater(t, len(parts), 2)
+	class := func(outcome, source string) int {
+		switch {
+		case strings.HasPrefix(outcome, "passed"):
+			return 0
+		case isChallengePageOutcome(outcome, source):
+			return 2
+		}
+		return 1
+	}
+	phase, seen := 0, map[int]int{}
+	for _, p := range parts {
+		for _, line := range bytes.Split(bytes.TrimSpace(inflate(t, p.body)), []byte("\n")) {
+			var r struct {
+				Type    string `json:"_type"`
+				Outcome string `json:"outcome"`
+				Source  string `json:"source"`
+			}
+			require.NoError(t, json.Unmarshal(line, &r))
+			if r.Type != "challenge_attempt" {
+				continue
+			}
+			c := class(r.Outcome, r.Source)
+			require.GreaterOrEqual(t, c, phase, "%s after a later kind of challenge row", r.Outcome)
+			phase = c
+			seen[c]++
+		}
+	}
+	require.Equal(t, map[int]int{0: 160, 1: 120, 2: 120}, seen)
+}
+
+// An IP too large to share a part but within both limits alone, up to the
+// exact gzip limit, ships whole in a part of its own.
+func TestIPThatFitsAloneByTheRealLimitIsWhole(t *testing.T) {
+	rng := rand.New(rand.NewSource(17))
+	var rows []requestEventRow
+	for i := range 1_050 {
+		r := floodRow(i+1, 2_000, rng, randomText(rng, []int{600, 1500}[min(i/50, 1)]))
+		r.ClientIP = []string{"10.0.0.1", "10.0.0.2"}[min(i/50, 1)]
+		rows = append(rows, r)
+	}
+	// The second IP's exact gzip size alone, as its part writes it.
+	var alone bytes.Buffer
+	zw := gzip.NewWriter(&alone)
+	for _, r := range rows[50:] {
+		require.NoError(t, encodeRequestEventRow(zw, 42, r))
+	}
+	require.NoError(t, zw.Close())
+	require.Greater(t, alone.Len(), gzipSlack, "precondition: within the 1 MiB reserve of the limit")
+	lim := batchLimits{raw: 64 << 20, gz: alone.Len()}
+	byIP := eventsByIP(t, splitBodies(t, lim, rows))
+	require.Len(t, byIP["10.0.0.1"], 1)
+	require.Len(t, byIP["10.0.0.2"], 1, "it fits one part exactly")
+	lim.gz--
+	require.Greater(t, len(eventsByIP(t, splitBodies(t, lim, rows))["10.0.0.2"]), 1, "one byte less and it is cut")
+}
+
+// Bodies waiting to ship count against the governor's share budget, so new
+// rows overflow sooner, but never toward the pressure that picks which rows
+// are sampled: sampling stays as on main.
+func TestWaitingBodiesNeverRaiseSamplingPressure(t *testing.T) {
+	g := newMemGovernor(1<<30, func() (uint64, bool) { return 0, true }, nil)
+	budget := int(g.shareBudget)
+	require.True(t, g.tryReserve(budget/2))
+	p := g.pressure()
+	g.charge(budget / 4)
+	require.Equal(t, p, g.pressure())
+	require.Equal(t, pressureSampleFloor(p), pressureSampleFloor(g.pressure()))
+	require.False(t, g.tryReserve(budget-budget/2-budget/4+1), "held bodies count for the hard limit")
+	require.True(t, g.tryReserve(budget-budget/2-budget/4))
+	g.charge(-budget / 4)
+	require.Zero(t, g.heldBytes.Load())
+}
+
+// A flush's time is every attempt to the client timeout and the backoffs
+// between them, as one body had on main.
+func TestFlushBudgetCoversEveryAttempt(t *testing.T) {
+	a := floodApp(t, "http://not-used.invalid")
+	a.client.Timeout = 10 * time.Second
+	require.Equal(t, 10*time.Second, a.flushBudget(0))
+	require.Equal(t, 31*time.Second, a.flushBudget(2))
+	require.Equal(t, 43400*time.Millisecond, a.flushBudget(3))
+}
+
+// A first encode refused only at its gzip trailer has written the health
+// rows already; the split encode counts them once.
+func TestSecondEncodeCountsHealthOnce(t *testing.T) {
+	domainHealthBudgetGuard(t)
+	a := floodApp(t, "http://not-used.invalid")
+	recordWireFlood(a, 2_000)
+	recordHealthKeys(a, 0, 30)
+	rows, _ := a.requestEvents.drain()
+	frame := a.prepareDomainHealth(a.drainDomainHealth(), domainHealthRawFrameBytes)
+	require.NotNil(t, frame)
+	t.Cleanup(func() { frame.finishEncoding(); frame.lease.release() })
+	one, err := encodeBatchWith(batchParts{domainHealth: frame}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
+	require.NoError(t, err)
+	parts, err := encodeBatchSplit(batchParts{domainHealth: frame, limits: batchLimits{raw: 1 << 30, gz: len(one) - 1}}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
+	require.NoError(t, err)
+	require.Greater(t, len(parts), 1)
+	n := 0
+	for _, p := range parts {
+		n += p.health
+	}
+	require.Equal(t, 30, n)
 }

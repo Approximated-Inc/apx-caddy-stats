@@ -1614,6 +1614,9 @@ func (a *StatsApp) flushLoop() {
 			// bounded by shutdownDeadline; on process exit Stop waits for
 			// it (Fly's kill_timeout, 5 s, may cut it shorter).
 			a.beginShutdownShipping()
+			if testHookFinalDrain != nil {
+				testHookFinalDrain()
+			}
 			parts, _, health, ok := a.drainAndEncodeParts(false)
 			if ok {
 				j := a.newAppShipJob(parts, a.cfg.shutdownMaxRetries, health)
@@ -1626,6 +1629,10 @@ func (a *StatsApp) flushLoop() {
 		}
 	}
 }
+
+// testHookFinalDrain, when set, runs at Stop before the final flush is
+// drained (tests: a slow final encode).
+var testHookFinalDrain func()
 
 // flushOnce drains every shard's counter + uniques maps into one
 // combined snapshot, encodes both as gzipped NDJSON, and POSTs it
@@ -2075,8 +2082,10 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 		}
 		return nil
 	}
-	// A split flush writes solved passes before any other challenge row, so
-	// no part holds an IP's failures while a later one holds its pass.
+	// A split flush writes solved passes first, then the other answers
+	// (failures and bare or sourceless rows), then the pages shown: no part
+	// holds an IP's failures while a later one holds its pass, or its pages
+	// while a later one holds the answers that erase them.
 	challenges := func() error {
 		write := func(keep func(challengeAttemptKey) bool) error {
 			for k, count := range challengeSnap {
@@ -2094,12 +2103,16 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 			return nil
 		}
 		passed := func(k challengeAttemptKey) bool { return strings.HasPrefix(k.outcome, "passed") }
+		page := func(k challengeAttemptKey) bool { return isChallengePageOutcome(k.outcome, k.source) }
 		if split {
-			if err := write(passed); err != nil {
-				return err
-			}
-			if err := write(func(k challengeAttemptKey) bool { return !passed(k) }); err != nil {
-				return err
+			for _, keep := range []func(challengeAttemptKey) bool{
+				passed,
+				func(k challengeAttemptKey) bool { return !passed(k) && !page(k) },
+				page,
+			} {
+				if err := write(keep); err != nil {
+					return err
+				}
 			}
 		} else if err := write(func(challengeAttemptKey) bool { return true }); err != nil {
 			return err
@@ -2155,7 +2168,6 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 		if parts.domainHealth == nil {
 			return nil
 		}
-		parts.domainHealth.encodedRows = 0 // this encode's rows only
 		if err := parts.domainHealth.writeTo(gz); err != nil {
 			return err
 		}
@@ -2163,13 +2175,14 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 		return nil
 	}
 	// Main's order for one body. A split flush ships its parts in the order
-	// written: what speaks for a visitor (challenge passes, then the other
-	// challenge rows) before anything that could speak against one, and
-	// totals last. A lost part drops the parts after it, so no IP's errors
-	// or detections arrive without its passes.
+	// written: challenge answers first, then the rows that carry no client
+	// IP (counters, uniques, edge verify), then each IP's request events,
+	// then what could speak against an IP (WAF detections, TLS fingerprints,
+	// layer 4 traffic). A lost part drops the parts after it, so no IP's
+	// errors or detections arrive without its passes and its events.
 	order := []func() error{counters, uniques, l4, fingerprints, coraza, challenges, edgeVerify, events, blocks, nodeStates, health}
 	if split {
-		order = []func() error{health, nodeStates, blocks, challenges, edgeVerify, events, coraza, fingerprints, l4, uniques, counters}
+		order = []func() error{health, nodeStates, blocks, challenges, counters, uniques, edgeVerify, events, coraza, fingerprints, l4}
 	}
 	for _, f := range order {
 		if err := f(); err != nil {

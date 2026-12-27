@@ -89,6 +89,7 @@ type memGovernor struct {
 	baselineRSS uint64 // RSS at construction; pressure() rescales above it
 
 	bufferBytes atomic.Int64  // bytes currently reserved by governed buffers
+	heldBytes   atomic.Int64  // encoded bodies waiting to ship: admission only
 	cachedRSS   atomic.Uint64 // refreshed every rssRefreshInterval
 
 	readRSS     func() (uint64, bool)
@@ -174,7 +175,7 @@ func (g *memGovernor) tryReserve(n int) bool {
 	budget := int64(g.shareBudget)
 	for {
 		cur := g.bufferBytes.Load()
-		if cur+nn > budget {
+		if cur+g.heldBytes.Load()+nn > budget {
 			return false
 		}
 		if g.bufferBytes.CompareAndSwap(cur, cur+nn) {
@@ -195,18 +196,17 @@ func (g *memGovernor) release(n int) {
 	}
 }
 
-// charge adds delta bytes (negative: returns them) to the governed tally
-// without the admission check: what is already encoded is held regardless,
-// and counting it makes new rows sample and overflow sooner. Nil-safe.
+// charge adds delta bytes (negative: returns them) held by encoded bodies
+// waiting to ship. They count against the share budget, so new rows
+// overflow sooner, but never toward pressure(): which rows are sampled
+// stays exactly as on main. Nil-safe.
 func (g *memGovernor) charge(delta int) {
 	if g == nil || delta == 0 {
 		return
 	}
-	if delta < 0 {
-		g.release(-delta)
-		return
+	if v := g.heldBytes.Add(int64(delta)); v < 0 {
+		g.heldBytes.CompareAndSwap(v, 0)
 	}
-	g.bufferBytes.Add(int64(delta))
 }
 
 // pressure returns a 0..1-ish signal that rises as either guard

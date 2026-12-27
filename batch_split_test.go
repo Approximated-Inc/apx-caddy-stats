@@ -302,29 +302,41 @@ func TestSplitFlushShipsPassesFirst(t *testing.T) {
 	require.Greater(t, len(bodies), 4)
 	require.Positive(t, bodies[0].types["domain_health"], "health ships first")
 	requireShipOrder(t, bodies)
-	require.Positive(t, bodies[len(bodies)-1].types["counter"])
 }
 
-// requireShipOrder checks no body holds a challenge row after one that held
-// request events or detections, and no body holds evidence after one that
-// held counters.
+// requireShipOrder checks the split order across bodies: challenge rows,
+// then counters and uniques, then request events, then what could speak
+// against an IP (WAF detections, fingerprints, layer 4 traffic). Kinds may
+// share a body; none comes after a body that held a later kind.
 func requireShipOrder(t *testing.T, bodies []limitBody) {
 	t.Helper()
-	firstEvidence, lastPass, lastEvidence, firstCounter := len(bodies), -1, -1, len(bodies)
-	for i, b := range bodies {
-		if b.types["challenge_attempt"] > 0 {
-			lastPass = i
+	stage := func(kind string) int {
+		switch {
+		case kind == "challenge_attempt" || kind == "challenge_loss":
+			return 1
+		case kind == "counter" || kind == "uniques":
+			return 2
+		case kind == "request_event":
+			return 3
+		case kind == "coraza_detection" || (strings.HasPrefix(kind, "l4_") && kind != "l4_block"):
+			return 4
 		}
-		if b.types["request_event"]+b.types["coraza_detection"] > 0 {
-			firstEvidence = min(firstEvidence, i)
-			lastEvidence = i
-		}
-		if b.types["counter"] > 0 {
-			firstCounter = min(firstCounter, i)
-		}
+		return 0
 	}
-	require.LessOrEqual(t, lastPass, firstEvidence, "challenge rows ship before evidence")
-	require.LessOrEqual(t, lastEvidence, firstCounter, "evidence ships before counters")
+	highest := 0
+	for i, b := range bodies {
+		lowest, top := 5, 0
+		for kind := range b.types {
+			if st := stage(kind); st > 0 {
+				lowest, top = min(lowest, st), max(top, st)
+			}
+		}
+		if top == 0 {
+			continue
+		}
+		require.GreaterOrEqual(t, lowest, highest, "body %d holds %v after a body of a later kind", i, b.types)
+		highest = top
+	}
 }
 
 // A 503 on a part in the middle is retried; nothing else is resent.
@@ -902,11 +914,11 @@ func TestHeldPartsAreChargedToTheGovernor(t *testing.T) {
 	f := newLimitIngest(t, appMaxBody, appMaxRaw)
 	a := floodApp(t, f.srv.URL)
 	require.NotNil(t, a.memGov)
-	base := a.memGov.bufferBytes.Load()
+	base := a.memGov.heldBytes.Load()
 	var second atomic.Int64
 	f.stored = func(n int) {
 		if n == 2 {
-			second.Store(a.memGov.bufferBytes.Load())
+			second.Store(a.memGov.heldBytes.Load())
 		}
 	}
 	// The second body sits in a buffer four times its size: what it holds
@@ -915,15 +927,15 @@ func TestHeldPartsAreChargedToTheGovernor(t *testing.T) {
 	held := append(make([]byte, 0, 4*len(small)), small...)
 	j := a.newAppShipJob([]batchPart{{body: gzipRows(t, "a"), rows: 1}, {body: held, rows: 1}}, 0, nil)
 	last := int64(cap(held))
-	require.Equal(t, base+int64(cap(j.parts[0].body))+last, a.memGov.bufferBytes.Load())
+	require.Equal(t, base+int64(cap(j.parts[0].body))+last, a.memGov.heldBytes.Load())
 	require.NoError(t, a.shipParts(context.Background(), context.Background(), j))
 	require.Equal(t, base+last, second.Load(), "a shipped part is no longer charged")
-	require.Equal(t, base, a.memGov.bufferBytes.Load())
+	require.Equal(t, base, a.memGov.heldBytes.Load())
 
 	j = a.newAppShipJob([]batchPart{{body: gzipRows(t, "c"), rows: 1}}, 0, nil)
-	require.Greater(t, a.memGov.bufferBytes.Load(), base)
+	require.Greater(t, a.memGov.heldBytes.Load(), base)
 	j.lose(domainHealthDropDelivery)
-	require.Equal(t, base, a.memGov.bufferBytes.Load())
+	require.Equal(t, base, a.memGov.heldBytes.Load())
 }
 
 func gzipRows(t *testing.T, rows ...string) []byte {
