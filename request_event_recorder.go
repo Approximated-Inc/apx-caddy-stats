@@ -1,6 +1,9 @@
 package apxstats
 
-import "sync"
+import (
+	"math"
+	"sync"
+)
 
 // requestEventRecorder accumulates raw request_event rows into a flat append
 // buffer per window, with a per-window sample-under-load guard plus a hard
@@ -18,7 +21,9 @@ import "sync"
 //
 // Cap: once len(rows) reaches maxRows, kept rows are dropped and counted
 // in overflow. drain swaps out the rows and resets seen + overflow for the
-// next window.
+// next window. A refusal cuts every visitor by time: the rows held are the
+// window's first ones. So drain marks each row of a window with overflow
+// (WindowRefused). Sampling is no refusal: a sampled row carries its weight.
 type requestEventRecorder struct {
 	mu        sync.Mutex
 	rows      []requestEventRow
@@ -188,8 +193,20 @@ func (r *requestEventRecorder) appendLocked(row requestEventRow, rate uint16) {
 
 // drain swaps out the accumulated rows, releases this window's governor
 // reservation, and resets the window (seen and overflow back to zero),
-// returning the rows plus this window's overflow.
+// returning the rows plus this window's overflow. With overflow it marks
+// every row, outside the lock.
 func (r *requestEventRecorder) drain() ([]requestEventRow, uint64) {
+	rows, overflow := r.take()
+	if overflow > 0 {
+		refused := uint32(min(overflow, math.MaxUint32))
+		for i := range rows {
+			rows[i].WindowRefused = refused
+		}
+	}
+	return rows, overflow
+}
+
+func (r *requestEventRecorder) take() ([]requestEventRow, uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 

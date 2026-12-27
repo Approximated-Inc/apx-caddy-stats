@@ -233,6 +233,25 @@ wrapper: `[apx_stats, apx_admission, subroute]`. It reads
 - Observe mode counts `would_shed` and admits. The admit path allocates
   nothing (≈ 70 ns with the latency clock); a shed takes ≈ 130 ns.
 
+## Refused request events
+
+The request event buffer is bounded by a row cap, the machine's memory share and
+its memory ceiling. When any of them is reached, every later request event of
+that flush window is refused, so what is kept is the window's first part: a
+visitor's early errors can arrive without the successes after them.
+
+Every request event of such a window carries `"window_refused": N`, the number
+of rows refused in it. The field is the last one of the row and is absent when
+nothing was refused. It is part of each event, so it can't be lost while an event
+of its window arrives, needs no row a full buffer could refuse, and is the same in
+every part of a split flush. Sampling does not set it: a sampled row carries its
+weight in `sample_rate`.
+
+A window whose events were all refused or lost sends no mark, as a flush lost
+whole sends none. A consumer must not judge a share (errors, tool user agents) by
+marked rows. Counts such as WAF detections and distinct failing paths only get
+lower. An app that does not know the field ignores it.
+
 ## Request correlation
 
 With request events enabled in `mode_v2`, `request_id` contains Caddy's

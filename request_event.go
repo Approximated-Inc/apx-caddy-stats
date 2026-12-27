@@ -34,6 +34,12 @@ type requestEventRow struct {
 	// TestRequest marks an Abuse Monitor test request whose tag verified
 	// (visitor_tag.go). Emitted only when true, so other rows keep their bytes.
 	TestRequest bool
+	// WindowRefused is how many request events the recorder refused in this
+	// row's window (row cap, memory share or memory ceiling): the same on
+	// every row of the window, 0 when none. Stamped at drain and emitted only
+	// when set. A row so marked may stand for a visitor whose later rows are
+	// missing, so the app judges no share by it. Sits in the struct's padding.
+	WindowRefused uint32
 
 	// --- mode_v2 fields (emitted only when V2 is true) ---
 	// TsUnixMs is epoch milliseconds (kept alongside TsUnixSec/`ts` for
@@ -64,6 +70,9 @@ type requestEventRow struct {
 // ts_ms, machine_id, machine_seq, disposition, host, request_id. This keeps the
 // legacy prefix byte-identical for non-v2 rows (old configs / old ingest).
 // Failed v2 rows additionally append upstream_failure_reason after request_id.
+//
+// Rows of a window with refused request events append window_refused last,
+// so the mark can't be lost while an event of its window arrives.
 //
 // ts is second-precision RFC3339 (formatTsSec). String fields go through
 // writeString so arbitrary-byte values (path, ua) are JSON-escaped.
@@ -134,6 +143,10 @@ func encodeRequestEventRow(w io.Writer, ps uint32, row requestEventRow) error {
 	}
 	if row.TestRequest {
 		b.WriteString(`,"test_request":true`)
+	}
+	if row.WindowRefused > 0 {
+		b.WriteByte(',')
+		writeUint32(&b, "window_refused", row.WindowRefused)
 	}
 	b.WriteString("}\n")
 	_, err := w.Write([]byte(b.String()))
