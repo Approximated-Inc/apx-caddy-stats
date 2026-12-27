@@ -816,7 +816,7 @@ func TestIPThatFitsAloneByTheRealLimitIsWhole(t *testing.T) {
 func TestWaitingFlushesLeaveTheNextWindowAsOnMain(t *testing.T) {
 	f := newLimitIngest(t, appMaxBody, appMaxRaw)
 	gate := make(chan struct{})
-	f.status = func(int, *http.Request) int { <-gate; return 0 }
+	f.status = func(int, *http.Request) int { <-gate; return 204 } // no decode: quick under -race
 	a := floodApp(t, f.srv.URL)
 	g := newMemGovernor(40<<20, func() (uint64, bool) { return 0, true }, nil)
 	a.memGov, a.requestEvents.gov = g, g
@@ -856,6 +856,7 @@ func TestWaitingFlushesLeaveTheNextWindowAsOnMain(t *testing.T) {
 	r.mu.Lock()
 	rows, overflow, pressure := r.rows, r.overflow, g.pressure()
 	r.mu.Unlock()
+	r.drain() // a small final flush
 	close(gate)
 	stopWithin(t, a, 30*time.Second)
 	require.Less(t, pressure, pressureSampleStart, "precondition: no sampling in this window")
