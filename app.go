@@ -551,7 +551,6 @@ func (a *StatsApp) Provision(ctx caddy.Context) error {
 	// can't know it). Byte-bounds the request_events + coraza buffers.
 	totalRAM := clampTotalRAM(detectTotalRAM())
 	a.memGov = newMemGovernor(totalRAM, readProcessRSS, a.logger)
-	a.memGov.join(&processMemory)
 	a.logger.Info("apx_stats: memory governor sized",
 		zap.Uint64("total_ram_bytes", totalRAM),
 		zap.Uint64("buffer_share_budget_bytes", a.memGov.shareBudget),
@@ -1749,7 +1748,7 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 
 	// request_events: flat drain. reqEventOverflow is observability-only here
 	// (no breaker — the recorder samples under load on its own).
-	var reqEventRows requestEventRows
+	var reqEventRows []requestEventRow
 	var reqEventOverflow uint64
 	if a.requestEvents != nil {
 		reqEventRows, reqEventOverflow = a.requestEvents.drain()
@@ -1771,7 +1770,7 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 			zap.Int("challenge_attempt_rows", len(challengeSnap)),
 			zap.Int("edge_verify_attempt_rows", len(edgeVerifySnap)),
 			zap.Int("domain_health_rows", healthRows),
-			zap.Int("request_event_rows", reqEventRows.len()),
+			zap.Int("request_event_rows", len(reqEventRows)),
 			zap.Uint64("request_event_overflow", reqEventOverflow))
 	}
 
@@ -1779,7 +1778,7 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 		len(ipSnap.topkRows) == 0 && len(ipSnap.sampled) == 0 &&
 		len(ipSnap.prefix) == 0 && len(ipSnap.ipSni) == 0 &&
 		len(fpSnap) == 0 && len(fpIpSnap) == 0 && len(corazaSnap) == 0 &&
-		len(challengeSnap) == 0 && len(challengeLossRows) == 0 && len(edgeVerifySnap) == 0 && reqEventRows.len() == 0 && len(l4BlockSnap) == 0 && len(nodeStateRows) == 0 && healthRows == 0 {
+		len(challengeSnap) == 0 && len(challengeLossRows) == 0 && len(edgeVerifySnap) == 0 && len(reqEventRows) == 0 && len(l4BlockSnap) == 0 && len(nodeStateRows) == 0 && healthRows == 0 {
 		return nil, 0, nil, false
 	}
 
@@ -1787,7 +1786,7 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 		len(ipSnap.topkRows) + len(ipSnap.sampled) +
 		len(ipSnap.prefix) + len(ipSnap.ipSni) +
 		len(fpSnap) + len(fpIpSnap) + len(corazaSnap) +
-		len(challengeSnap) + len(challengeLossRows) + len(edgeVerifySnap) + reqEventRows.len() + len(l4BlockSnap) + len(nodeStateRows) + healthRows
+		len(challengeSnap) + len(challengeLossRows) + len(edgeVerifySnap) + len(reqEventRows) + len(l4BlockSnap) + len(nodeStateRows) + healthRows
 	metricBufferSize.Set(float64(rowCount))
 
 	parts, err := encodeBatchFn(batchParts{machineID: a.machineID, nodeStates: nodeStateRows, domainHealth: healthFrame, challengeLoss: challengeLossRows, limits: ingestLimits}, a.ProxyServerIDValue, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, l4BlockSnap)
@@ -1964,7 +1963,7 @@ func isPermanent(err error) bool {
 // (ts/proxy_server_id/vhost_id) key fields. Histogram buckets are
 // emitted sparsely — buckets with zero counts are omitted to keep the
 // wire small.
-func encodeBatch(proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows requestEventRows, blockSnapshots ...map[l4BlockKey]uint64) ([]byte, error) {
+func encodeBatch(proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows []requestEventRow, blockSnapshots ...map[l4BlockKey]uint64) ([]byte, error) {
 	return encodeBatchWith(batchParts{}, proxyServerID, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, blockSnapshots...)
 }
 
@@ -1984,7 +1983,7 @@ type batchParts struct {
 var encodeBatchFn = encodeBatchSplit
 
 // encodeBatchWith encodes one body, however large.
-func encodeBatchWith(parts batchParts, proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows requestEventRows, blockSnapshots ...map[l4BlockKey]uint64) ([]byte, error) {
+func encodeBatchWith(parts batchParts, proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows []requestEventRow, blockSnapshots ...map[l4BlockKey]uint64) ([]byte, error) {
 	out, err := encodeRowsTo(newPartWriter(batchLimits{}, batchLimits{}), parts, proxyServerID, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, blockSnapshots...)
 	if err != nil {
 		return nil, err
@@ -1994,7 +1993,7 @@ func encodeBatchWith(parts batchParts, proxyServerID uint32, flushTs uint32, sna
 
 // encodeBatchSplit encodes the flush into parts under parts.limits, in ship
 // order (see partWriter.finish).
-func encodeBatchSplit(parts batchParts, proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows requestEventRows, blockSnapshots ...map[l4BlockKey]uint64) ([]batchPart, error) {
+func encodeBatchSplit(parts batchParts, proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows []requestEventRow, blockSnapshots ...map[l4BlockKey]uint64) ([]batchPart, error) {
 	encode := func(gz *partWriter) ([]batchPart, error) {
 		return encodeRowsTo(gz, parts, proxyServerID, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, blockSnapshots...)
 	}
@@ -2009,7 +2008,7 @@ func encodeBatchSplit(parts batchParts, proxyServerID uint32, flushTs uint32, sn
 	return out, err
 }
 
-func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows requestEventRows, blockSnapshots ...map[l4BlockKey]uint64) ([]batchPart, error) {
+func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows []requestEventRow, blockSnapshots ...map[l4BlockKey]uint64) ([]batchPart, error) {
 	split := gz.cut.raw > 0
 	counters := func() error {
 		for k, c := range snap {
@@ -2153,8 +2152,8 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 		if split {
 			return gz.writeEventsByIP(proxyServerID, reqEventRows)
 		}
-		for i := range reqEventRows.len() {
-			if err := encodeRequestEventRow(gz, proxyServerID, *reqEventRows.at(i)); err != nil {
+		for _, row := range reqEventRows {
+			if err := encodeRequestEventRow(gz, proxyServerID, row); err != nil {
 				return err
 			}
 		}

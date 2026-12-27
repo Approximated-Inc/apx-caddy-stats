@@ -1,7 +1,6 @@
 package apxstats
 
 import (
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +22,6 @@ import (
 const (
 	// bufferShareFraction is the slice of total RAM the governed buffers
 	// may hold combined — the "leave 60% for everything else" knob.
-	// Request rows have bufferFloorFraction beside it.
 	bufferShareFraction = 0.40
 	// rssCeilingFraction is the line total process RSS must not cross —
 	// the OOM-prevention backstop under which baseline + buffers +
@@ -41,24 +39,35 @@ const (
 	// One ~µs procfs read per second; the hot path only loads the cache.
 	rssRefreshInterval = time.Second
 	// rssRefreshPressureInterval replaces rssRefreshInterval while
-	// pressure() is past pressureRefreshStart: near a limit, the ~1s cache
+	// pressure() is past pressureSampleStart: near a limit, the ~1s cache
 	// lag is the window in which an extreme flood could cross the ceiling
 	// undetected, and the extra ~µs statm reads only happen then.
 	rssRefreshPressureInterval = 150 * time.Millisecond
 )
 
-// pressureRefreshStart is the 0..1 governor pressure past which the RSS
-// reading refreshes faster.
-const pressureRefreshStart = 0.70
+// Pressure-driven sample floor: as governor pressure rises past
+// pressureSampleStart, the request_events recorder raises its MINIMUM
+// sample factor toward pressureSampleMaxFactor at pressure 1.0 —
+// shedding rows progressively (a fair downsample) instead of hitting
+// the hard tryReserve cliff.
+const (
+	pressureSampleStart     = 0.70
+	pressureSampleMaxFactor = 16
+)
 
-// memAccount tallies what governed buffers hold.
-type memAccount struct {
-	bufferBytes atomic.Int64 // in the governed share
-	floorBytes  atomic.Int64 // request rows in the floor beside it
+// pressureSampleFloor maps a 0..1 governor pressure to a minimum
+// sampling factor: 1 (no floor) at or below pressureSampleStart, rising
+// linearly to pressureSampleMaxFactor at pressure >= 1.0.
+func pressureSampleFloor(p float64) int {
+	if p <= pressureSampleStart {
+		return 1
+	}
+	span := (p - pressureSampleStart) / (1 - pressureSampleStart)
+	if span > 1 {
+		span = 1
+	}
+	return 1 + int(span*float64(pressureSampleMaxFactor-1)+0.5)
 }
-
-// processMemory is what all apps hold: after a config reload several are alive.
-var processMemory memAccount
 
 // memGovernor enforces two limits over the governed buffers:
 //
@@ -73,18 +82,14 @@ var processMemory memAccount
 //
 // One instance per StatsApp, built at Provision and shared by the
 // request_events recorder, Coraza detections and domain-health counters.
-// Request rows, which can be thinned, are held to what all apps together hold
-// (process). The others can only be refused and have a share per app.
 type memGovernor struct {
-	*memAccount // this app's
-	process     *memAccount
-
 	totalRAM    uint64
 	shareBudget uint64 // bufferShareFraction * totalRAM
 	rssCeiling  uint64 // rssCeilingFraction * totalRAM
 	baselineRSS uint64 // RSS at construction; pressure() rescales above it
 
-	cachedRSS atomic.Uint64 // refreshed every rssRefreshInterval
+	bufferBytes atomic.Int64  // bytes currently reserved by governed buffers
+	cachedRSS   atomic.Uint64 // refreshed every rssRefreshInterval
 
 	readRSS     func() (uint64, bool)
 	logger      *zap.Logger
@@ -97,8 +102,6 @@ type memGovernor struct {
 // refreshLoop.
 func newMemGovernor(totalRAM uint64, readRSS func() (uint64, bool), logger *zap.Logger) *memGovernor {
 	g := &memGovernor{
-		memAccount:  &memAccount{},
-		process:     &memAccount{},
 		totalRAM:    totalRAM,
 		shareBudget: uint64(bufferShareFraction * float64(totalRAM)),
 		rssCeiling:  uint64(rssCeilingFraction * float64(totalRAM)),
@@ -108,16 +111,6 @@ func newMemGovernor(totalRAM uint64, readRSS func() (uint64, bool), logger *zap.
 	g.refreshRSS()
 	g.baselineRSS = g.cachedRSS.Load()
 	return g
-}
-
-// join counts g's bytes in process too, before it holds any. An app that never
-// drains (it failed to start) gives back what it holds when it is collected.
-func (g *memGovernor) join(process *memAccount) {
-	g.process = process
-	runtime.AddCleanup(g, func(own *memAccount) {
-		process.bufferBytes.Add(-own.bufferBytes.Load())
-		process.floorBytes.Add(-own.floorBytes.Load())
-	}, g.memAccount)
 }
 
 // refreshRSS reads true process RSS once and caches it atomically. On
@@ -159,7 +152,7 @@ func (g *memGovernor) refreshLoop(stop <-chan struct{}) {
 // normal ~1s cadence, tightened to rssRefreshPressureInterval while the
 // governor is under pressure.
 func (g *memGovernor) nextRefreshInterval() time.Duration {
-	if g.pressure() > pressureRefreshStart {
+	if g.pressure() > pressureSampleStart {
 		return rssRefreshPressureInterval
 	}
 	return rssRefreshInterval
@@ -177,49 +170,14 @@ func (g *memGovernor) tryReserve(n int) bool {
 	if g.cachedRSS.Load() > g.rssCeiling {
 		return false
 	}
-	g.process.bufferBytes.Add(int64(n))
-	if !addUnder(&g.bufferBytes, n, int64(g.shareBudget)) {
-		g.process.bufferBytes.Add(-int64(n))
-		return false
-	}
-	return true
-}
-
-// reserveRows reserves n bytes for request rows, up to requestShareLimit of
-// the share with what every app holds.
-func (g *memGovernor) reserveRows(n int) bool {
-	if !addUnder(&g.process.bufferBytes, n, int64(requestShareLimit*float64(g.shareBudget))) {
-		return false
-	}
-	g.bufferBytes.Add(int64(n))
-	return true
-}
-
-// reserveFloor reserves n bytes for request rows in the floor. An app takes at
-// most half of what the others leave, so the next one has room, too.
-func (g *memGovernor) reserveFloor(n int) bool {
-	left := int64(bufferFloorFraction*float64(g.totalRAM)) - g.floorBytes.Load() - int64(n)
-	if !addUnder(&g.process.floorBytes, n, left) {
-		return false
-	}
-	g.floorBytes.Add(int64(n))
-	return true
-}
-
-func (g *memGovernor) releaseFloor(n int) {
-	g.floorBytes.Add(-int64(n))
-	g.process.floorBytes.Add(-int64(n))
-}
-
-// addUnder adds n to total unless it would then be more than limit.
-func addUnder(total *atomic.Int64, n int, limit int64) bool {
 	nn := int64(n)
+	budget := int64(g.shareBudget)
 	for {
-		cur := total.Load()
-		if cur+nn > limit {
+		cur := g.bufferBytes.Load()
+		if cur+nn > budget {
 			return false
 		}
-		if total.CompareAndSwap(cur, cur+nn) {
+		if g.bufferBytes.CompareAndSwap(cur, cur+nn) {
 			return true
 		}
 	}
@@ -234,9 +192,7 @@ func (g *memGovernor) release(n int) {
 	}
 	if v := g.bufferBytes.Add(-int64(n)); v < 0 {
 		g.bufferBytes.CompareAndSwap(v, 0)
-		n += int(v)
 	}
-	g.process.bufferBytes.Add(-int64(n))
 }
 
 // pressure returns a 0..1-ish signal that rises as either guard

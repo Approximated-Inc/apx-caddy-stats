@@ -854,12 +854,12 @@ func TestWaitingFlushesLeaveTheNextWindowAsOnMain(t *testing.T) {
 	}
 	r := a.requestEvents
 	r.mu.Lock()
-	every, pressure := r.every, g.pressure()
+	rows, overflow, pressure := r.rows, r.overflow, g.pressure()
 	r.mu.Unlock()
-	rows, overflow := drained(r) // a small final flush
+	r.drain() // a small final flush
 	close(gate)
 	stopWithin(t, a, 30*time.Second)
-	require.Equal(t, 1, every, "precondition: no thinning in this window, pressure %f", pressure)
+	require.Less(t, pressure, pressureSampleStart, "precondition: no sampling in this window")
 	require.Zero(t, overflow)
 	fail, ok := 0, 0
 	for _, x := range rows {
@@ -890,13 +890,13 @@ func TestSecondEncodeCountsHealthOnce(t *testing.T) {
 	a := floodApp(t, "http://not-used.invalid")
 	recordWireFlood(a, 2_000)
 	recordHealthKeys(a, 0, 30)
-	rows, _ := drained(a.requestEvents)
+	rows, _ := a.requestEvents.drain()
 	frame := a.prepareDomainHealth(a.drainDomainHealth(), domainHealthRawFrameBytes)
 	require.NotNil(t, frame)
 	t.Cleanup(func() { frame.finishEncoding(); frame.lease.release() })
-	one, err := encodeBatchWith(batchParts{domainHealth: frame}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, pieces(rows))
+	one, err := encodeBatchWith(batchParts{domainHealth: frame}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
 	require.NoError(t, err)
-	parts, err := encodeBatchSplit(batchParts{domainHealth: frame, limits: batchLimits{raw: 1 << 30, gz: len(one) - 1}}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, pieces(rows))
+	parts, err := encodeBatchSplit(batchParts{domainHealth: frame, limits: batchLimits{raw: 1 << 30, gz: len(one) - 1}}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
 	require.NoError(t, err)
 	require.Greater(t, len(parts), 1)
 	n := 0

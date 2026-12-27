@@ -60,8 +60,8 @@ func randomText(rng *rand.Rand, n int) string {
 func TestFlushUnderLimitsIsOneUnchangedBody(t *testing.T) {
 	a := floodApp(t, "http://not-used.invalid")
 	recordWireFlood(a, 2_000)
-	rows, _ := drained(a.requestEvents)
-	parts, err := encodeBatchSplit(batchParts{limits: ingestLimits}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, pieces(rows))
+	rows, _ := a.requestEvents.drain()
+	parts, err := encodeBatchSplit(batchParts{limits: ingestLimits}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
 	require.NoError(t, err)
 	require.Len(t, parts, 1)
 	require.Equal(t, 2_000, parts[0].rows)
@@ -704,11 +704,11 @@ func TestStopDuringSplitFlushNeverResendsAStoredPart(t *testing.T) {
 func TestFirstEncodeGzipLimitIsExact(t *testing.T) {
 	a := floodApp(t, "http://not-used.invalid")
 	recordWireFlood(a, 3_000)
-	rows, _ := drained(a.requestEvents)
-	one, err := encodeBatchWith(batchParts{}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, pieces(rows))
+	rows, _ := a.requestEvents.drain()
+	one, err := encodeBatchWith(batchParts{}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
 	require.NoError(t, err)
 	at := func(lim int) []batchPart {
-		parts, err := encodeBatchSplit(batchParts{limits: batchLimits{raw: 1 << 30, gz: lim}}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, pieces(rows))
+		parts, err := encodeBatchSplit(batchParts{limits: batchLimits{raw: 1 << 30, gz: lim}}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
 		require.NoError(t, err)
 		return parts
 	}
@@ -784,7 +784,7 @@ func requireCutByTime(t *testing.T, in map[int][]int64) {
 // in ship order, checking each fits the limits.
 func splitBodies(t *testing.T, lim batchLimits, rows []requestEventRow) [][]byte {
 	t.Helper()
-	parts, err := encodeBatchSplit(batchParts{limits: lim}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, pieces(rows))
+	parts, err := encodeBatchSplit(batchParts{limits: lim}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
 	require.NoError(t, err)
 	var out [][]byte
 	for _, p := range parts {

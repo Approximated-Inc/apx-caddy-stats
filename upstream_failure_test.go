@@ -41,7 +41,7 @@ func failureWireRow(t *testing.T, modeV2 bool, selected bool, next caddyhttp.Han
 	if modeV2 {
 		buffer := newRequestEventRecorderV2(10, 10, nil)
 		buffer.record(rows[0])
-		rows, _ = drained(buffer)
+		rows, _ = buffer.drain()
 	}
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)

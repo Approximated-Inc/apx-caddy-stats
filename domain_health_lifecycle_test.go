@@ -97,7 +97,7 @@ func TestDomainHealthEncodeErrorDropsCredits(t *testing.T) {
 	domainHealthBudgetGuard(t)
 	original := encodeBatchFn
 	t.Cleanup(func() { encodeBatchFn = original })
-	encodeBatchFn = func(batchParts, uint32, uint32, map[Key]*Counter, map[uniqueKey]map[uint64]struct{}, map[L4SniKey]*l4SniCounter, l4IpSnap, map[fingerprintKey]*fingerprintCounter, map[fingerprintIpKey]*fingerprintCounter, []corazaDetection, map[challengeAttemptKey]uint64, map[edgeVerifyAttemptKey]uint64, requestEventRows, ...map[l4BlockKey]uint64) ([]batchPart, error) {
+	encodeBatchFn = func(batchParts, uint32, uint32, map[Key]*Counter, map[uniqueKey]map[uint64]struct{}, map[L4SniKey]*l4SniCounter, l4IpSnap, map[fingerprintKey]*fingerprintCounter, map[fingerprintIpKey]*fingerprintCounter, []corazaDetection, map[challengeAttemptKey]uint64, map[edgeVerifyAttemptKey]uint64, []requestEventRow, ...map[l4BlockKey]uint64) ([]batchPart, error) {
 		return nil, errors.New("encode failed")
 	}
 	a := domainHealthBudgetApp(t)

@@ -862,7 +862,7 @@ func TestServeHTTP_V2RowCarriesResolvedMachineID(t *testing.T) {
 	w := httptest.NewRecorder()
 	require.NoError(t, h.ServeHTTP(w, r, nextHandler(200)))
 
-	rows, _ := drained(a.requestEvents)
+	rows, _ := a.requestEvents.drain()
 	require.Len(t, rows, 1)
 	require.True(t, rows[0].V2)
 	require.Equal(t, "148e394f7e9218", rows[0].MachineID)

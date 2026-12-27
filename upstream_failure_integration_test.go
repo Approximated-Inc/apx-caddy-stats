@@ -133,7 +133,7 @@ func TestUpstreamFailureMemoryAccountingAndSampling(t *testing.T) {
 	for range 10 {
 		buffer.record(row)
 	}
-	rows, _ := drained(buffer)
+	rows, _ := buffer.drain()
 	require.Len(t, rows, 10, "upstream failures must keep served-row sampling")
 	for _, got := range rows {
 		require.Equal(t, uint16(1), got.SampleRate)
