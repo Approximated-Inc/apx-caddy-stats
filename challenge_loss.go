@@ -1,7 +1,7 @@
 package apxstats
 
 import (
-	"compress/gzip"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -154,7 +154,7 @@ func newChallengeCarry(ps uint32, snap map[challengeAttemptKey]uint64, losses []
 //	{"_type":"challenge_loss","ts":"...","proxy_server_id":N,"lost_count":N}
 //
 // ts is the lost minute, not the flush minute.
-func encodeChallengeLossRow(w *gzip.Writer, e challengeLossEntry) error {
+func encodeChallengeLossRow(w io.Writer, e challengeLossEntry) error {
 	var b strings.Builder
 	b.Grow(96)
 	b.WriteByte('{')

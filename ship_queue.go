@@ -32,14 +32,20 @@ func (c ingestRuntime) shutdownDeadlineOrDefault() time.Duration {
 	return defaultShutdownDeadlineMs * time.Millisecond
 }
 
-// shipJob is one encoded batch waiting to ship.
+// shipJob is one encoded flush waiting to ship: one queue entry however many
+// parts it has, so its parts never push each other out or ship out of turn.
 type shipJob struct {
-	body     []byte
-	rows     int
-	retries  int
-	shutdown bool // ship under the shutdown deadline and a retired slot
+	parts    []batchPart // left to ship, in order
+	rows     int         // rows in parts
+	retries  int         // left, shared by the parts
+	shutdown bool        // ship under the shutdown deadline and a retired slot
 	health   *domainHealthLease
-	carry    *challengeCarry // challenge minutes and loss rows this batch carries
+	// healthLeft counts health rows not yet settled, healthLost those lost.
+	healthLeft, healthLost int
+	halvings               int // parts halved after a 413, at most maxHalvings
+	// final: the flush drained at Stop. It ships ahead of every job
+	// waiting, parts put back by Stop included.
+	final bool
 }
 
 // shipQueue is a small FIFO with drop-oldest overflow. One consumer
@@ -62,25 +68,51 @@ func (q *shipQueue) signal() {
 	}
 }
 
-// push appends j, returning the job dropped to make room (nil if none).
+// push appends j (a final job goes to the head), returning the job dropped
+// to make room (nil if none): the oldest, never the final one.
 func (q *shipQueue) push(j *shipJob) (dropped *shipJob) {
 	q.mu.Lock()
 	if len(q.jobs) >= shipQueueCap {
-		dropped = q.shiftLocked()
+		i := min(q.afterFinalLocked(), len(q.jobs)-1)
+		dropped = q.jobs[i]
+		n := i + copy(q.jobs[i:], q.jobs[i+1:])
+		q.jobs[n] = nil
+		q.jobs = q.jobs[:n]
 	}
-	q.jobs = append(q.jobs, j)
+	if j.final {
+		q.jobs = append([]*shipJob{j}, q.jobs...)
+	} else {
+		q.jobs = append(q.jobs, j)
+	}
 	q.mu.Unlock()
 	q.signal()
 	return dropped
 }
 
-// pushFront requeues a job cut short by Stop, ahead of everything else.
-// Allowed after close: only the consumer calls it.
+// pushFront requeues a job cut short by Stop, ahead of everything but the
+// final flush. Allowed after close: only the consumer calls it.
 func (q *shipQueue) pushFront(j *shipJob) {
 	q.mu.Lock()
-	q.jobs = append([]*shipJob{j}, q.jobs...)
+	i := q.afterFinalLocked()
+	q.jobs = append(q.jobs[:i], append([]*shipJob{j}, q.jobs[i:]...)...)
 	q.mu.Unlock()
 	q.signal()
+}
+
+// finalFirst reports whether the final flush heads the queue.
+func (q *shipQueue) finalFirst() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.jobs) > 0 && q.jobs[0].final
+}
+
+// afterFinalLocked is the index of the first job that is not final.
+func (q *shipQueue) afterFinalLocked() int {
+	i := 0
+	for i < len(q.jobs) && q.jobs[i].final {
+		i++
+	}
+	return i
 }
 
 // shiftLocked removes the head in place and clears the vacated slot, so a
@@ -163,8 +195,11 @@ func (a *StatsApp) startShipper() {
 func (a *StatsApp) beginShutdownShipping() {
 	a.shutdownCtx, a.shutdownCancel = context.WithTimeout(context.Background(), a.cfg.shutdownDeadlineOrDefault())
 	context.AfterFunc(a.shutdownCtx, a.attemptCancel)
-	close(a.shutdownReady)
 }
+
+// finalQueued lets shipLoop ship under the shutdown deadline, once the
+// final flush is queued (or there is none), so it goes first.
+func (a *StatsApp) finalQueued() { close(a.shutdownReady) }
 
 // processExiting reports whether Caddy is exiting the process (it then
 // os.Exits right after stopping apps). A variable so tests can set it.
@@ -172,14 +207,13 @@ var processExiting = caddy.Exiting
 
 func (a *StatsApp) enqueueShip(j *shipJob) {
 	if dropped := a.shipQ.push(j); dropped != nil {
-		dropped.health.drop(domainHealthDropQueue)
-		dropped.carry.fail()
-		atomic.AddUint64(&a.dropped, uint64(dropped.rows))
-		metricDroppedRows.Add(float64(dropped.rows))
-		metricShipQueueDroppedRows.Add(float64(dropped.rows))
+		rows := dropped.lose(domainHealthDropQueue)
+		atomic.AddUint64(&a.dropped, uint64(rows))
+		metricDroppedRows.Add(float64(rows))
+		metricShipQueueDroppedRows.Add(float64(rows))
 		if a.logger != nil {
 			a.logger.Warn("apx_stats: ship queue full; dropping oldest batch",
-				zap.Int("rows", dropped.rows))
+				zap.Int("rows", rows))
 		}
 	}
 }
@@ -231,6 +265,10 @@ func (a *StatsApp) shipLoop() {
 		ctx, wait := a.attemptCtx, a.tickCtx
 		if j.shutdown || a.tickCtx.Err() != nil {
 			<-a.shutdownReady
+			if !j.final && a.shipQ.finalFirst() {
+				a.shipQ.pushFront(j) // behind the final flush
+				continue
+			}
 			ctx, wait = a.shutdownCtx, a.shutdownCtx
 			if !j.shutdown {
 				j.shutdown = true
@@ -238,37 +276,93 @@ func (a *StatsApp) shipLoop() {
 			}
 			if !slot {
 				if !acquireRetiredSlot() {
-					j.health.drop(domainHealthDropDelivery)
-					j.carry.fail()
-					a.dropRows(j.rows, "busy", nil)
+					a.dropRows(j.lose(domainHealthDropDelivery), "busy", nil)
 					a.dropQueued("busy")
 					return
 				}
 				slot = true
 			}
 		}
-		err := a.shipWithRetryWait(ctx, wait, j.body, j.retries)
+		err := a.shipParts(ctx, wait, j)
 		switch {
 		case err == nil:
-			j.health.release()
 			if j.shutdown {
 				metricRetiredShip.WithLabelValues("ok").Inc()
 			}
-		case !j.shutdown && !isPermanent(err) && a.tickCtx.Err() != nil:
-			// Retries ended by Stop: put the body back at the head and retry
-			// it under the shutdown deadline instead of dropping it.
+		case !j.shutdown && a.tickCtx.Err() != nil && !isPermanent(err):
+			// Retries ended by Stop: put the parts left back at the head and
+			// retry them under the shutdown deadline instead of dropping them.
 			a.shipQ.pushFront(j)
 		case j.shutdown:
-			j.health.drop(domainHealthDropDelivery)
 			// A retired instance's failure hands its loss to the replacement.
-			j.carry.fail()
-			a.dropRows(j.rows, shipFailureResult(ctx, err), err)
+			a.dropRows(j.lose(domainHealthDropDelivery), shipFailureResult(ctx, err), err)
 		default:
-			j.health.drop(domainHealthDropDelivery)
-			j.carry.fail()
-			a.dropRows(j.rows, "", err)
+			// The ingest is failing: drop the rest of the flush with the part,
+			// as the queue prefers fresher flushes.
+			a.dropRows(j.lose(domainHealthDropDelivery), "", err)
 		}
 	}
+}
+
+// shipParts ships j's parts in order, sharing one retry budget and the time
+// a single body had: (retries+1) client timeouts plus the backoffs. No part,
+// retry or backoff starts that would pass that time, but a POST under way is
+// never cut for it (cutting one the app has read would send its rows twice),
+// so a flush can run one client timeout past it. A split part the app
+// refuses as too large is halved in place, never inside an IP's request
+// events that fit: the app stores nothing from a 413, so no row is sent
+// twice. Any other failure returns with that part still first. A permanent
+// one (a 413 on one row, on an unsplit body or past maxHalvings included)
+// loses that part and every part after it, so what arrives is always the
+// flush's first parts: no IP's errors or detections without its passes. The
+// caller drops them.
+func (a *StatsApp) shipParts(ctx, wait context.Context, j *shipJob) error {
+	var mayStart func(time.Time) bool
+	if budget := a.flushBudget(j.retries); budget > 0 {
+		end := time.Now().Add(budget)
+		mayStart = func(at time.Time) bool { return at.Before(end) }
+	}
+	for len(j.parts) > 0 {
+		p := j.parts[0]
+		err := a.shipWithRetryWait(ctx, wait, p.body, &j.retries, mayStart)
+		if isTooLarge(err) && p.rows > 1 && p.split && j.halvings < maxHalvings {
+			at, herr := halveAt(p)
+			if herr == nil {
+				var halves [2]batchPart
+				if halves, herr = halve(p, at); herr == nil {
+					j.halvings++
+					j.parts = append(halves[:], j.parts[1:]...)
+					metricSplitBodies.Inc()
+					continue
+				}
+			}
+		}
+		if err != nil {
+			if isTooLarge(err) {
+				metricTooLargeRows.Add(float64(p.rows))
+			}
+			return err
+		}
+		j.parts[0] = batchPart{}
+		j.parts = j.parts[1:]
+		j.rows -= p.rows
+		j.settle(p, true, domainHealthDropDelivery)
+	}
+	return nil
+}
+
+// flushBudget is how long one body could take on main: every attempt to the
+// client timeout, and the backoffs between them. Zero (no client timeout)
+// sets no deadline.
+func (a *StatsApp) flushBudget(retries int) time.Duration {
+	if a.client.Timeout <= 0 {
+		return 0
+	}
+	d := time.Duration(retries+1) * a.client.Timeout
+	for i := 1; i <= retries; i++ {
+		d += backoff(i)
+	}
+	return d
 }
 
 // dropQueued counts every job still queued as dropped.
@@ -278,8 +372,6 @@ func (a *StatsApp) dropQueued(result string) {
 		if !ok {
 			return
 		}
-		j.health.drop(domainHealthDropDelivery)
-		j.carry.fail()
-		a.dropRows(j.rows, result, nil)
+		a.dropRows(j.lose(domainHealthDropDelivery), result, nil)
 	}
 }

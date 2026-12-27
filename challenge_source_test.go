@@ -236,10 +236,10 @@ func drainRows(t *testing.T, a *StatsApp, minute uint32, keys ...challengeAttemp
 	for _, k := range keys {
 		a.RecordChallengeAttempt(k)
 	}
-	body, rows, health, carry, ok := a.drainAndEncodeCarry(false)
+	parts, _, health, ok := a.drainAndEncodeParts(false)
 	require.True(t, ok)
 	t.Cleanup(func() { health.release() })
-	return &shipJob{body: body, rows: rows, health: health, carry: carry}
+	return newShipJob(parts, 0, health)
 }
 
 func recordAndDrain(t *testing.T, a *StatsApp, minute uint32, ip, outcome string) *shipJob {
@@ -545,6 +545,7 @@ func runShutdownShipLoop(t *testing.T, a *StatsApp, jobs ...*shipJob) {
 	t.Cleanup(a.tickCancel)
 	t.Cleanup(a.attemptCancel)
 	a.beginShutdownShipping()
+	a.finalQueued()
 	for _, j := range jobs {
 		j.shutdown = true
 		a.enqueueShip(j)
@@ -623,7 +624,7 @@ func TestEncodeFailureHandsLossBack(t *testing.T) {
 	defer srv.Close()
 	a := newTestApp(t, srv.URL, "key")
 	old := encodeBatchFn
-	encodeBatchFn = func(parts batchParts, ps, ts uint32, snap map[Key]*Counter, uniq map[uniqueKey]map[uint64]struct{}, sni map[L4SniKey]*l4SniCounter, ip l4IpSnap, fp map[fingerprintKey]*fingerprintCounter, fpIP map[fingerprintIpKey]*fingerprintCounter, cz []corazaDetection, ch map[challengeAttemptKey]uint64, ev map[edgeVerifyAttemptKey]uint64, re []requestEventRow, bl ...map[l4BlockKey]uint64) ([]byte, error) {
+	encodeBatchFn = func(parts batchParts, ps, ts uint32, snap map[Key]*Counter, uniq map[uniqueKey]map[uint64]struct{}, sni map[L4SniKey]*l4SniCounter, ip l4IpSnap, fp map[fingerprintKey]*fingerprintCounter, fpIP map[fingerprintIpKey]*fingerprintCounter, cz []corazaDetection, ch map[challengeAttemptKey]uint64, ev map[edgeVerifyAttemptKey]uint64, re []requestEventRow, bl ...map[l4BlockKey]uint64) ([]batchPart, error) {
 		return nil, context.Canceled
 	}
 	t.Cleanup(func() { encodeBatchFn = old })

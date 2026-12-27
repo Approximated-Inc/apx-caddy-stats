@@ -1,7 +1,7 @@
 package apxstats
 
 import (
-	"compress/gzip"
+	"io"
 	"strconv"
 	"strings"
 	"sync"
@@ -166,7 +166,7 @@ func (a *nodeStateAccumulator) reset() {
 
 func drainNodeStateRows() []nodeStateMinute { return nodeStates.drain() }
 
-func encodeNodeStateRow(w *gzip.Writer, ps uint32, machineID string, m nodeStateMinute) error {
+func encodeNodeStateRow(w io.Writer, ps uint32, machineID string, m nodeStateMinute) error {
 	var b strings.Builder
 	b.Grow(512)
 	b.WriteByte('{')

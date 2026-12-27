@@ -1,7 +1,7 @@
 package apxstats
 
 import (
-	"compress/gzip"
+	"io"
 	"strings"
 	"time"
 
@@ -155,7 +155,7 @@ func ownedTruncate(s string, max int) string {
 //	 "rule_id":N,"severity":"...","rule_msg":"...","tags":[...],"tx_id":"...",
 //	 "request_uri":"...","request_method":"...","request_host":"...",
 //	 "client_ip":"...","match_data":"...","was_blocked":N}
-func encodeCorazaDetectionRow(w *gzip.Writer, ev corazaDetection, proxyServerID uint32) error {
+func encodeCorazaDetectionRow(w io.Writer, ev corazaDetection, proxyServerID uint32) error {
 	var b strings.Builder
 	b.Grow(448)
 	b.WriteByte('{')

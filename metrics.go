@@ -101,6 +101,24 @@ var metricDroppedRows = promauto.NewCounter(
 	},
 )
 
+// metricSplitBodies counts bodies added by splitting a flush, at encode or
+// after a 413.
+var metricSplitBodies = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Name: "apx_stats_split_bodies_total",
+		Help: "apx-caddy-stats extra ingest bodies from splitting an oversized flush",
+	},
+)
+
+// metricTooLargeRows counts rows dropped because the app refused their body
+// as too large and it could not be split further (also in dropped rows).
+var metricTooLargeRows = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Name: "apx_stats_too_large_rows_total",
+		Help: "apx-caddy-stats rows dropped in a body the ingest refused as too large",
+	},
+)
+
 // metricStopWait observes how long StatsApp.Stop waited for the final
 // batch to ship (capped by ingest.stop_wait_ms).
 var metricStopWait = promauto.NewHistogram(

@@ -1,7 +1,7 @@
 package apxstats
 
 import (
-	"compress/gzip"
+	"io"
 	"strings"
 )
 
@@ -40,7 +40,7 @@ const edgeVerifyMaxKeys = 50_000
 // minute. Matches the `normalize_edge_verify_attempt_row/1` clause in
 // the Phoenix analytics ingest controller, which downcases vhost, bounds
 // path_bucket, whitelists outcome, and floors attempt_count at 1.
-func encodeEdgeVerifyAttemptRow(w *gzip.Writer, ps, ts uint32, k edgeVerifyAttemptKey, count uint64) error {
+func encodeEdgeVerifyAttemptRow(w io.Writer, ps, ts uint32, k edgeVerifyAttemptKey, count uint64) error {
 	var b strings.Builder
 	b.Grow(176)
 	b.WriteByte('{')
