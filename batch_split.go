@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"sort"
 	"time"
 )
 
@@ -78,6 +79,7 @@ type partWriter struct {
 	raw        int
 	cur        batchPart
 	parts      []batchPart
+	hold       bool // inside a group cutBefore made room for: never cut
 }
 
 func newPartWriter(cut, abort batchLimits) *partWriter {
@@ -87,18 +89,31 @@ func newPartWriter(cut, abort batchLimits) *partWriter {
 	return w
 }
 
-func (w *partWriter) newBuf() *partBuf { return &partBuf{max: max(w.cut.gz, w.abort.gz)} }
+// splitWriter is the writer for a flush's second encode, into parts. It
+// takes over the refused first encode's buffer and compressor, so the
+// second encode does not allocate another body's worth while the first
+// awaits collection.
+func (first *partWriter) splitWriter(limits batchLimits) *partWriter {
+	w := &partWriter{cut: limits, gz: first.gz}
+	w.buf = w.newBuf()
+	w.buf.b = first.buf.b[:0]
+	first.buf.b, first.gz = nil, nil
+	w.gz.Reset(w.buf)
+	return w
+}
+
+func (w *partWriter) newBuf() *partBuf {
+	return &partBuf{max: max(w.cut.gz, w.abort.gz), hard: w.abort.gz > 0}
+}
 
 func (w *partWriter) Write(p []byte) (int, error) {
 	if w.abort.raw > 0 && (w.raw+len(p) > w.abort.raw || len(w.buf.b) > w.abort.gz) {
 		return 0, errOverLimits
 	}
-	if w.raw > 0 && w.cut.raw > 0 && (w.raw+len(p) > w.cut.raw || len(w.buf.b)+len(p)+gzipSlack > w.cut.gz) {
-		if err := w.close(); err != nil {
+	if !w.hold {
+		if err := w.cutBefore(len(p)); err != nil {
 			return 0, err
 		}
-		w.gz.Reset(w.buf)
-		metricSplitBodies.Inc()
 	}
 	n, err := w.gz.Write(p)
 	w.raw += n
@@ -108,16 +123,32 @@ func (w *partWriter) Write(p []byte) (int, error) {
 
 var newlineBytes = []byte{'\n'}
 
+// cutBefore closes the part when n more raw bytes might not fit in it.
+func (w *partWriter) cutBefore(n int) error {
+	if w.raw > 0 && w.cut.raw > 0 && (w.raw+n > w.cut.raw || len(w.buf.b)+n+gzipSlack > w.cut.gz) {
+		if err := w.close(); err != nil {
+			return err
+		}
+		w.gz.Reset(w.buf)
+		metricSplitBodies.Inc()
+	}
+	return nil
+}
+
 // partBuf is a part's gzip sink. It doubles like bytes.Buffer but stops at
 // max, so a part near the limit does not sit in twice its size; past max
-// (one row larger than a part) it doubles again.
+// (one row larger than a part) it doubles again. A hard buffer (the first,
+// unsplit encode) refuses to pass max: that body is about to be dropped.
 type partBuf struct {
-	b   []byte
-	max int
+	b    []byte
+	max  int
+	hard bool
 }
 
 func (p *partBuf) Write(x []byte) (int, error) {
-	if need := len(p.b) + len(x); need > cap(p.b) {
+	if need := len(p.b) + len(x); p.hard && need > p.max {
+		return 0, errOverLimits
+	} else if need > cap(p.b) {
 		c := max(2*cap(p.b), need, 512)
 		if need <= p.max {
 			c = min(c, p.max)
@@ -155,6 +186,76 @@ func (w *partWriter) finish() ([]batchPart, error) {
 		w.parts[i], w.parts[j] = w.parts[j], w.parts[i]
 	}
 	return w.parts, nil
+}
+
+// groupBufMax bounds the encoded IP group writeEventsByIP keeps to write
+// whole; a larger group is measured and then encoded again.
+const groupBufMax = 256 << 10
+
+// writeEventsByIP writes a split flush's request events grouped by client
+// IP, each IP's in record order and in one part: the app's request-event
+// budget takes or refuses a body's events whole, so a lost or refused part
+// loses an IP's events of the flush whole, as main loses the flush. The
+// central decision compares an IP's errors with its other requests. Parts
+// are packed in IP order. Only an IP too large for one part is cut, by
+// time. A group up to groupBufMax is encoded once into a reused buffer; a
+// larger one is measured row by row first, so no large group is held.
+func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
+	idx := make([]int32, len(rows))
+	for i := range idx {
+		idx[i] = int32(i)
+	}
+	sort.SliceStable(idx, func(a, b int) bool { return rows[idx[a]].ClientIP < rows[idx[b]].ClientIP })
+	limit := min(w.cut.raw, w.cut.gz-gzipSlack)
+	var group, scratch bytes.Buffer
+	for start := 0; start < len(idx); {
+		ip := rows[idx[start]].ClientIP
+		end := start + 1
+		for end < len(idx) && rows[idx[end]].ClientIP == ip {
+			end++
+		}
+		g := idx[start:end]
+		start = end
+		group.Reset()
+		n := 0
+		for ; n < len(g) && group.Len() <= groupBufMax; n++ {
+			if err := encodeRequestEventRow(&group, ps, rows[g[n]]); err != nil {
+				return err
+			}
+		}
+		if n == len(g) && group.Len() <= limit {
+			// One Write: a part is cut before it, never inside it.
+			if _, err := w.Write(group.Bytes()); err != nil {
+				return err
+			}
+			continue
+		}
+		size := group.Len()
+		for _, i := range g[n:] {
+			if size > limit {
+				break
+			}
+			scratch.Reset()
+			if err := encodeRequestEventRow(&scratch, ps, rows[i]); err != nil {
+				return err
+			}
+			size += scratch.Len()
+		}
+		if size <= limit {
+			if err := w.cutBefore(size); err != nil {
+				return err
+			}
+			w.hold = true
+		}
+		for _, i := range g {
+			if err := encodeRequestEventRow(w, ps, rows[i]); err != nil {
+				w.hold = false
+				return err
+			}
+		}
+		w.hold = false
+	}
+	return nil
 }
 
 // errIngestTooLarge is the app's 413: it stored nothing from the body.
@@ -291,5 +392,9 @@ func (j *shipJob) lose(reason domainHealthDropReason) int {
 		j.settle(p, false, reason)
 	}
 	j.parts, j.rows = nil, 0
+	j.account()
 	return rows
 }
+
+// errFlushBudget: a part or retry would start past the time one body had.
+var errFlushBudget = errors.New("flush ship budget spent")

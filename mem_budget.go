@@ -195,6 +195,20 @@ func (g *memGovernor) release(n int) {
 	}
 }
 
+// charge adds delta bytes (negative: returns them) to the governed tally
+// without the admission check: what is already encoded is held regardless,
+// and counting it makes new rows sample and overflow sooner. Nil-safe.
+func (g *memGovernor) charge(delta int) {
+	if g == nil || delta == 0 {
+		return
+	}
+	if delta < 0 {
+		g.release(-delta)
+		return
+	}
+	g.bufferBytes.Add(int64(delta))
+}
+
 // pressure returns a 0..1-ish signal that rises as either guard
 // approaches its limit: the max of buffer-share utilization and RSS
 // growth above the construction baseline toward the ceiling.

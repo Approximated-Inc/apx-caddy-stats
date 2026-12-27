@@ -37,6 +37,9 @@ type limitIngest struct {
 	// fits, when set, sees the inflated body of a POST within the limits and
 	// answers it instead unless it returns 0.
 	fits func(raw []byte) int
+	// stored, when set, runs after the nth POST's rows are kept and before
+	// it is answered: an ingest slow to answer what it already took.
+	stored func(n int)
 
 	mu       sync.Mutex
 	posts    int
@@ -109,6 +112,11 @@ func (f *limitIngest) serve(w http.ResponseWriter, r *http.Request) {
 		b.types[rowType(line)]++
 	}
 	f.accepted = append(f.accepted, b)
+	if f.stored != nil {
+		f.mu.Unlock()
+		f.stored(n)
+		f.mu.Lock()
+	}
 	w.WriteHeader(204)
 }
 

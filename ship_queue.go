@@ -43,6 +43,31 @@ type shipJob struct {
 	// healthLeft counts health rows not yet settled, healthLost those lost.
 	healthLeft, healthLost int
 	halvings               int // parts halved after a 413, at most maxHalvings
+	// gov is charged the bytes of the parts still held, so a flood waiting
+	// to ship counts against the buffers' memory share.
+	gov     *memGovernor
+	charged int
+}
+
+// newAppShipJob is newShipJob charged to the app's memory governor.
+func (a *StatsApp) newAppShipJob(parts []batchPart, retries int, health *domainHealthLease) *shipJob {
+	j := newShipJob(parts, retries, health)
+	j.gov = a.memGov
+	j.account()
+	return j
+}
+
+// account brings the governor's charge to the bytes j still holds.
+func (j *shipJob) account() {
+	if j.gov == nil {
+		return
+	}
+	n := 0
+	for _, p := range j.parts {
+		n += len(p.body)
+	}
+	j.gov.charge(n - j.charged)
+	j.charged = n
 }
 
 // shipQueue is a small FIFO with drop-oldest overflow. One consumer
@@ -268,27 +293,28 @@ func (a *StatsApp) shipLoop() {
 	}
 }
 
-// shipParts ships j's parts in order, sharing one retry budget and the
-// deadline a single body had: (retries+1) client timeouts plus the backoffs.
-// A part the app refuses as too large is halved in place: the app stores
+// shipParts ships j's parts in order, sharing one retry budget and the time
+// a single body had: (retries+1) client timeouts plus the backoffs. No part
+// or retry starts after that time, but a POST under way is never cut for it
+// (cutting one the app has read would send its rows twice), so a flush can
+// run one client timeout past it. A part the app refuses as too large is halved in place: the app stores
 // nothing from a 413, so no row is sent twice. A single row, or a part
 // refused once the flush used maxHalvings, is dropped alone, as is a part
 // refused for any other reason; the first such error is returned once every
 // other part is settled. A transient failure returns with that part still
 // first.
 func (a *StatsApp) shipParts(ctx, wait context.Context, j *shipJob) error {
+	var mayStart func(time.Time) bool
 	if budget := a.flushBudget(j.retries); budget > 0 {
-		d := time.Now().Add(budget)
-		var cancelCtx, cancelWait context.CancelFunc
-		ctx, cancelCtx = context.WithDeadline(ctx, d)
-		defer cancelCtx()
-		wait, cancelWait = context.WithDeadline(wait, d)
-		defer cancelWait()
+		end := time.Now().Add(budget)
+		mayStart = func(at time.Time) bool { return at.Before(end) }
 	}
+	defer j.account()
 	var lost error
 	for len(j.parts) > 0 {
+		j.account()
 		p := j.parts[0]
-		err := a.shipWithRetryWait(ctx, wait, p.body, &j.retries)
+		err := a.shipWithRetryWait(ctx, wait, p.body, &j.retries, mayStart)
 		if err != nil && !isPermanent(err) {
 			return err
 		}

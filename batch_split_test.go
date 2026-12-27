@@ -10,6 +10,8 @@ import (
 	"math/rand"
 	"net/http"
 	"strings"
+	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -183,8 +185,11 @@ func challengeFlush(t *testing.T, a *StatsApp, n int) {
 	for i := range n {
 		pinChallengeMinute(t, 29_000_000+uint32(i%2))
 		outcome, source := "passed", "automatic"
-		if i%5 == 0 {
-			outcome, source = "issued_page", ""
+		switch i % 5 {
+		case 0:
+			outcome = "issued_page" // a page outcome: no loss minute
+		case 1:
+			outcome, source = "issued_page", "" // no source: not a page outcome
 		}
 		a.RecordChallengeAttempt(challengeAttemptKey{vhost: "v", ip: fmt.Sprintf("10.0.%d.%d", i/250, i%250), outcome: outcome, source: source})
 	}
@@ -500,6 +505,31 @@ func TestLostHalfReturnsOnlyItsChallengeCarry(t *testing.T) {
 	require.Empty(t, lossSnapshot())
 }
 
+// A lost flush returns its loss rows and one loss per attempt of each
+// minute, page outcomes left out, whether it was lost whole or in halves.
+func TestLostFlushChallengeCarryLeavesPageOutcomesOut(t *testing.T) {
+	want := map[challengeLossKey]uint64{}
+	for m, n := range map[uint32]uint64{28_999_990: 2, 28_999_991: 1, 29_000_000: 4, 29_000_001: 4} {
+		want[challengeLossKey{ps: 9730000, minute: m}] = n
+	}
+	for name, first := range map[string]int{"whole": 400, "halved": 413} {
+		t.Run(name, func(t *testing.T) {
+			f := newLimitIngest(t, appMaxBody, appMaxRaw)
+			f.status = func(n int, _ *http.Request) int {
+				if n == 1 {
+					return first
+				}
+				return 400
+			}
+			a := floodApp(t, f.srv.URL)
+			challengeFlush(t, a, 10)
+			a.flushBatch(0, false)
+			require.Equal(t, first == 413, f.posts > 1)
+			require.Equal(t, want, lossSnapshot())
+		})
+	}
+}
+
 // Planned parts: a lost part returns exactly the minutes and loss rows of
 // its own rows, whichever minutes other parts delivered.
 func TestLostPartReturnsExactlyItsChallengeRows(t *testing.T) {
@@ -569,29 +599,311 @@ func TestSplitFlushSharesOneRetryBudget(t *testing.T) {
 	require.Positive(t, a.Dropped())
 }
 
-// A split flush ends by the deadline one body had: nothing queued behind it
-// waits longer than on main.
-func TestSplitFlushKeepsOneBodysDeadline(t *testing.T) {
+// A split flush starts no part or retry past the time one body had on
+// main, and never cuts a POST under way: the part the ingest took while
+// the time ran out is settled as shipped, not kept to send again.
+func TestSplitFlushKeepsOneBodysTime(t *testing.T) {
 	domainHealthBudgetGuard(t)
 	f := newLimitIngest(t, appMaxBody, appMaxRaw)
-	f.status = func(int, *http.Request) int {
-		time.Sleep(60 * time.Millisecond)
-		return 0
-	}
+	f.stored = func(int) { time.Sleep(120 * time.Millisecond) }
 	a := floodApp(t, f.srv.URL)
 	a.client.Timeout = 150 * time.Millisecond
 	splitFlush(t, a)
 	parts, _, health, ok := a.drainAndEncodeParts(false)
 	require.True(t, ok)
-	require.Greater(t, len(parts), 6, "precondition: longer than the deadline without it")
-	j := newShipJob(parts, 0, health)
+	require.Greater(t, len(parts), 6, "precondition: longer than one body's time")
+	j := newShipJob(parts, 1, health)
+	budget := a.flushBudget(1)
 	start := time.Now()
 	err := a.shipParts(context.Background(), context.Background(), j)
-	require.Less(t, time.Since(start), 300*time.Millisecond)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Positive(t, f.rowsOnce(t))
+	took := time.Since(start)
+	require.ErrorIs(t, err, errFlushBudget)
+	require.Greater(t, took, budget, "precondition: the last POST ran past the time")
+	require.Less(t, took, budget+a.client.Timeout)
 	require.NotEmpty(t, j.parts)
+	require.Equal(t, splitFlushRows, f.rowsOnce(t)+j.rows, "no row both stored and still held")
 	a.dropRows(j.lose(domainHealthDropDelivery), "", err)
+}
+
+// Stop during a split flush never resends a part the ingest already took:
+// the flush's time ends by not starting the next part, never by cutting
+// the one under way, and Stop ships the rest.
+func TestStopDuringSplitFlushNeverResendsAStoredPart(t *testing.T) {
+	domainHealthBudgetGuard(t)
+	smallParts(t, 600)
+	f := newLimitIngest(t, appMaxBody, appMaxRaw)
+	entered := make(chan struct{})
+	f.stored = func(n int) {
+		switch n {
+		case 1:
+			time.Sleep(200 * time.Millisecond)
+		case 2:
+			close(entered)
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	a := newTestApp(t, f.srv.URL, "key")
+	realisticShutdownConfig(a)
+	defer finishShipper(t, a)
+	a.cfg.flushInterval = 20 * time.Millisecond
+	a.cfg.maxRetries = 0
+	a.client.Timeout = 300 * time.Millisecond
+	for i := 1; i <= 16; i++ {
+		a.Record(Key{VhostID: uint32(i), Status: 200, Method: "GET"}, CounterDelta{BytesIn: 1})
+	}
+	require.NoError(t, a.Start())
+	<-entered
+	time.Sleep(50 * time.Millisecond)
+	stopWithin(t, a, 5*time.Second)
+	require.Greater(t, f.posts, 2, "precondition: the flush was split")
+	require.Equal(t, 16, f.rowsOnce(t))
+	require.Zero(t, a.Dropped())
+}
+
+// The first encode refuses a body one byte over the gzip limit and keeps
+// one exactly at it.
+func TestFirstEncodeGzipLimitIsExact(t *testing.T) {
+	a := floodApp(t, "http://not-used.invalid")
+	recordWireFlood(a, 3_000)
+	rows, _ := a.requestEvents.drain()
+	one, err := encodeBatchWith(batchParts{}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
+	require.NoError(t, err)
+	at := func(lim int) []batchPart {
+		parts, err := encodeBatchSplit(batchParts{limits: batchLimits{raw: 1 << 30, gz: lim}}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
+		require.NoError(t, err)
+		return parts
+	}
+	parts := at(len(one))
+	require.Len(t, parts, 1)
+	require.Equal(t, one, parts[0].body)
+	require.Greater(t, len(at(len(one)-1)), 1)
+}
+
+// The first encode never grows its buffer past the gzip limit: a body that
+// will not fit is refused, not doubled and then thrown away.
+func TestFirstEncodeNeverGrowsPastTheLimit(t *testing.T) {
+	rng := rand.New(rand.NewSource(8))
+	w := newPartWriter(batchLimits{}, batchLimits{raw: 1 << 30, gz: 300 << 10})
+	var err error
+	for err == nil {
+		_, err = w.Write([]byte(randomText(rng, 4000) + "\n"))
+	}
+	require.ErrorIs(t, err, errOverLimits)
+	require.LessOrEqual(t, cap(w.buf.b), 300<<10)
+}
+
+// A job holding no health rows has nothing to lose: its lease is released.
+func TestJobWithoutHealthRowsReleasesItsLease(t *testing.T) {
+	domainHealthBudgetGuard(t)
+	domainHealthCredits.Add(3)
+	lease := &domainHealthLease{records: 3}
+	newShipJob([]batchPart{{rows: 2}}, 0, lease)
+	require.True(t, lease.released.Load())
+	require.Zero(t, domainHealthCredits.Load())
+}
+
+// eventsByIP maps each IP to its request events' machine_seq per part.
+func eventsByIP(t *testing.T, bodies [][]byte) map[string]map[int][]int64 {
+	t.Helper()
+	out := map[string]map[int][]int64{}
+	for i, raw := range bodies {
+		for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+			var r struct {
+				Type string `json:"_type"`
+				IP   string `json:"client_ip"`
+				Seq  int64  `json:"machine_seq"`
+			}
+			require.NoError(t, json.Unmarshal(line, &r))
+			if r.Type != "request_event" {
+				continue
+			}
+			if out[r.IP] == nil {
+				out[r.IP] = map[int][]int64{}
+			}
+			out[r.IP][i] = append(out[r.IP][i], r.Seq)
+		}
+	}
+	return out
+}
+
+// requireCutByTime checks each part holds a run of the IP's events in
+// record order, and the runs do not overlap.
+func requireCutByTime(t *testing.T, in map[int][]int64) {
+	t.Helper()
+	var runs [][2]int64
+	for _, seqs := range in {
+		require.IsIncreasing(t, seqs)
+		runs = append(runs, [2]int64{seqs[0], seqs[len(seqs)-1]})
+	}
+	sort.Slice(runs, func(a, b int) bool { return runs[a][0] < runs[b][0] })
+	for i := 1; i < len(runs); i++ {
+		require.Greater(t, runs[i][0], runs[i-1][1])
+	}
+}
+
+// splitBodies encodes rows as a split flush and returns the parts inflated,
+// in ship order, checking each fits the limits.
+func splitBodies(t *testing.T, lim batchLimits, rows []requestEventRow) [][]byte {
+	t.Helper()
+	parts, err := encodeBatchSplit(batchParts{limits: lim}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
+	require.NoError(t, err)
+	var out [][]byte
+	for _, p := range parts {
+		require.LessOrEqual(t, len(p.body), lim.gz)
+		raw := inflate(t, p.body)
+		require.LessOrEqual(t, len(raw), lim.raw)
+		out = append(out, raw)
+	}
+	return out
+}
+
+func ipRows(rng *rand.Rand, ips, perIP, ua int) []requestEventRow {
+	var rows []requestEventRow
+	for i := 0; i < ips*perIP; i++ {
+		r := floodRow(i+1, ips*perIP, rng, randomText(rng, ua))
+		r.ClientIP = fmt.Sprintf("10.1.%d.%d", (i%ips)/250, (i%ips)%250)
+		rows = append(rows, r)
+	}
+	return rows
+}
+
+// A split flush puts all of one IP's request events in one part, in record
+// order.
+func TestSplitKeepsEachIPInOnePart(t *testing.T) {
+	rng := rand.New(rand.NewSource(5))
+	rows := ipRows(rng, 300, 6, 200)
+	lim := batchLimits{raw: 64 << 10, gz: 1 << 30}
+	bodies := splitBodies(t, lim, rows)
+	require.Greater(t, len(bodies), 4)
+	byIP := eventsByIP(t, bodies)
+	require.Len(t, byIP, 300)
+	for ip, in := range byIP {
+		require.Len(t, in, 1, "ip %s is in more than one part", ip)
+		requireCutByTime(t, in)
+	}
+}
+
+// An IP too large for a part is cut by time, every part still fits, and
+// the other IPs each stay in one part: one busy IP whose events fit the
+// group buffer, and one whose events are measured.
+func TestBusyIPIsCutByTime(t *testing.T) {
+	rng := rand.New(rand.NewSource(6))
+	rows := ipRows(rng, 50, 4, 200)
+	busy := map[string]int{"203.0.113.9": 300, "203.0.113.10": 900}
+	seq := 1_000
+	for ip, n := range busy {
+		for range n {
+			r := floodRow(seq, 2_000, rng, randomText(rng, 200))
+			r.ClientIP = ip
+			rows = append(rows, r)
+			seq++
+		}
+	}
+	lim := batchLimits{raw: 64 << 10, gz: 1 << 30}
+	bodies := splitBodies(t, lim, rows)
+	byIP := eventsByIP(t, bodies)
+	for ip, in := range byIP {
+		if _, ok := busy[ip]; ok {
+			require.Greater(t, len(in), 1, "ip %s", ip)
+			requireCutByTime(t, in)
+			continue
+		}
+		require.Len(t, in, 1, "ip %s is in more than one part", ip)
+	}
+}
+
+// IP groups larger than the group buffer are measured: one that fits a
+// part starts a part of its own if it must, and one that does not is cut.
+func TestLargeIPGroupsAreMeasured(t *testing.T) {
+	rng := rand.New(rand.NewSource(9))
+	rows := ipRows(rng, 20, 3, 200)
+	sizes := map[string]int{"203.0.113.1": 1_200, "203.0.113.2": 1_200, "203.0.113.3": 2_600}
+	seq := 1_000
+	for _, ip := range []string{"203.0.113.1", "203.0.113.2", "203.0.113.3"} {
+		for range sizes[ip] {
+			r := floodRow(seq, 6_000, rng, randomText(rng, 200))
+			r.ClientIP = ip
+			rows = append(rows, r)
+			seq++
+		}
+	}
+	lim := batchLimits{raw: 1 << 20, gz: 1 << 30}
+	byIP := eventsByIP(t, splitBodies(t, lim, rows))
+	require.Len(t, byIP["203.0.113.1"], 1)
+	require.Len(t, byIP["203.0.113.2"], 1)
+	require.Greater(t, len(byIP["203.0.113.3"]), 1)
+	requireCutByTime(t, byIP["203.0.113.3"])
+}
+
+// A split flush keeps each IP in one part under a tight gzip limit too,
+// where flate's lag moves a part's size during a group.
+func TestSplitKeepsEachIPInOnePartUnderTheGzipLimit(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	rows := ipRows(rng, 400, 6, 1500)
+	for seed := range 6 {
+		lim := batchLimits{raw: 1 << 30, gz: gzipSlack + (300+seed*37)<<10}
+		bodies := splitBodies(t, lim, rows)
+		require.Greater(t, len(bodies), 4)
+		for ip, in := range eventsByIP(t, bodies) {
+			require.Len(t, in, 1, "gzip limit %d: ip %s is in more than one part", lim.gz, ip)
+		}
+	}
+}
+
+// Rows written while a group is held stay in the part, past the cut.
+func TestHeldGroupIsNeverCut(t *testing.T) {
+	w := newPartWriter(batchLimits{raw: 100, gz: 1 << 30}, batchLimits{})
+	_, err := w.Write([]byte("a\n"))
+	require.NoError(t, err)
+	w.hold = true
+	for range 3 {
+		_, err = w.Write([]byte(strings.Repeat("b", 60) + "\n"))
+		require.NoError(t, err)
+	}
+	w.hold = false
+	_, err = w.Write([]byte("c\n"))
+	require.NoError(t, err)
+	parts, err := w.finish()
+	require.NoError(t, err)
+	require.Len(t, parts, 2)
+	require.Equal(t, 4, parts[1].rows, "the first part, shipped last")
+}
+
+// Parts waiting to ship are charged to the memory governor until settled.
+func TestHeldPartsAreChargedToTheGovernor(t *testing.T) {
+	f := newLimitIngest(t, appMaxBody, appMaxRaw)
+	a := floodApp(t, f.srv.URL)
+	require.NotNil(t, a.memGov)
+	base := a.memGov.bufferBytes.Load()
+	var second atomic.Int64
+	f.stored = func(n int) {
+		if n == 2 {
+			second.Store(a.memGov.bufferBytes.Load())
+		}
+	}
+	j := a.newAppShipJob([]batchPart{{body: gzipRows(t, "a"), rows: 1}, {body: gzipRows(t, "bb"), rows: 1}}, 0, nil)
+	last := int64(len(j.parts[1].body))
+	require.Equal(t, base+int64(len(j.parts[0].body))+last, a.memGov.bufferBytes.Load())
+	require.NoError(t, a.shipParts(context.Background(), context.Background(), j))
+	require.Equal(t, base+last, second.Load(), "a shipped part is no longer charged")
+	require.Equal(t, base, a.memGov.bufferBytes.Load())
+
+	j = a.newAppShipJob([]batchPart{{body: gzipRows(t, "c"), rows: 1}}, 0, nil)
+	require.Greater(t, a.memGov.bufferBytes.Load(), base)
+	j.lose(domainHealthDropDelivery)
+	require.Equal(t, base, a.memGov.bufferBytes.Load())
+}
+
+func gzipRows(t *testing.T, rows ...string) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	gz := gzip.NewWriter(&b)
+	for _, r := range rows {
+		_, err := io.WriteString(gz, `{"_type":"counter","v":"`+r+`"}`+"\n")
+		require.NoError(t, err)
+	}
+	require.NoError(t, gz.Close())
+	return b.Bytes()
 }
 
 // A shutdown flush with one refused part counts one outcome.

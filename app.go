@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -765,7 +766,7 @@ func (a *StatsApp) deliverRetiredHTTP() {
 		if !ok {
 			continue
 		}
-		j := newShipJob(parts, a.cfg.maxRetries, health)
+		j := a.newAppShipJob(parts, a.cfg.maxRetries, health)
 		j.shutdown = true // retired: labels its failures like a shutdown ship
 		if !acquireRetiredSlot() {
 			a.dropRows(j.lose(domainHealthDropDelivery), "busy", nil)
@@ -1598,7 +1599,7 @@ func (a *StatsApp) flushLoop() {
 		select {
 		case <-t.C:
 			if parts, _, health, ok := a.drainAndEncodeParts(false); ok {
-				a.enqueueShip(newShipJob(parts, a.cfg.maxRetries, health))
+				a.enqueueShip(a.newAppShipJob(parts, a.cfg.maxRetries, health))
 			}
 		case <-a.stopCh:
 			a.tickCancel()
@@ -1615,7 +1616,7 @@ func (a *StatsApp) flushLoop() {
 			a.beginShutdownShipping()
 			parts, _, health, ok := a.drainAndEncodeParts(false)
 			if ok {
-				j := newShipJob(parts, a.cfg.shutdownMaxRetries, health)
+				j := a.newAppShipJob(parts, a.cfg.shutdownMaxRetries, health)
 				j.shutdown = true
 				a.enqueueShip(j)
 			}
@@ -1648,7 +1649,7 @@ func (a *StatsApp) flushBatch(maxRetries int, httpOnly bool) {
 	if !ok {
 		return
 	}
-	j := newShipJob(parts, maxRetries, health)
+	j := a.newAppShipJob(parts, maxRetries, health)
 	if err := a.shipParts(context.Background(), context.Background(), j); err != nil {
 		a.dropRows(j.lose(domainHealthDropDelivery), "", err)
 	}
@@ -1829,15 +1830,16 @@ func (a *StatsApp) shipWithRetry(body []byte) error {
 // context. Cancelling ctx cuts an in-flight POST and any backoff sleep at
 // once, which is what bounds Stop and retired shipping.
 func (a *StatsApp) shipWithRetryN(ctx context.Context, body []byte, maxRetries int) error {
-	return a.shipWithRetryWait(ctx, ctx, body, &maxRetries)
+	return a.shipWithRetryWait(ctx, ctx, body, &maxRetries, nil)
 }
 
 // shipWithRetryWait cuts attempts with ctx but stops retrying (backoff
 // sleeps, further attempts) as soon as wait is done, letting an in-flight
 // attempt finish. Cancelling a POST the ingest has already read would make
 // the retry double the batch. Each retry takes one from *retries, which the
-// parts of a flush share.
-func (a *StatsApp) shipWithRetryWait(ctx, wait context.Context, body []byte, retries *int) error {
+// parts of a flush share. mayStart, when set, is asked before each attempt:
+// no means errFlushBudget, and nothing in flight is cut.
+func (a *StatsApp) shipWithRetryWait(ctx, wait context.Context, body []byte, retries *int, mayStart func(time.Time) bool) error {
 	var lastErr error
 	for attempt := 0; attempt == 0 || *retries > 0; attempt++ {
 		if attempt > 0 {
@@ -1855,6 +1857,9 @@ func (a *StatsApp) shipWithRetryWait(ctx, wait context.Context, body []byte, ret
 		}
 		if err := wait.Err(); err != nil {
 			return err
+		}
+		if mayStart != nil && !mayStart(time.Now()) {
+			return errFlushBudget
 		}
 		err := a.shipOnce(ctx, body)
 		if err == nil {
@@ -1979,9 +1984,10 @@ func encodeBatchSplit(parts batchParts, proxyServerID uint32, flushTs uint32, sn
 	// First as the one body main sends; only a flush past the limits is
 	// encoded again into parts (the first try stops at the limit, so it
 	// holds at most one body's worth).
-	out, err := encode(newPartWriter(batchLimits{}, parts.limits))
-	if err == errOverLimits {
-		out, err = encode(newPartWriter(parts.limits, batchLimits{}))
+	first := newPartWriter(batchLimits{}, parts.limits)
+	out, err := encode(first)
+	if errors.Is(err, errOverLimits) {
+		out, err = encode(first.splitWriter(parts.limits))
 	}
 	return out, err
 }
@@ -2071,9 +2077,15 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 			return nil, err
 		}
 	}
-	for _, row := range reqEventRows {
-		if err := encodeRequestEventRow(gz, proxyServerID, row); err != nil {
+	if gz.cut.raw > 0 {
+		if err := gz.writeEventsByIP(proxyServerID, reqEventRows); err != nil {
 			return nil, err
+		}
+	} else {
+		for _, row := range reqEventRows {
+			if err := encodeRequestEventRow(gz, proxyServerID, row); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, blocks := range blockSnapshots {
@@ -2087,6 +2099,9 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 		if err := encodeNodeStateRow(gz, proxyServerID, parts.machineID, m); err != nil {
 			return nil, err
 		}
+	}
+	if parts.domainHealth != nil {
+		parts.domainHealth.encodedRows = 0 // this encode's rows only
 	}
 	if err := parts.domainHealth.writeTo(gz); err != nil {
 		return nil, err
