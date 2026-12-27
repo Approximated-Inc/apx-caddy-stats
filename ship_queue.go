@@ -37,13 +37,12 @@ func (c ingestRuntime) shutdownDeadlineOrDefault() time.Duration {
 type shipJob struct {
 	parts    []batchPart // left to ship, in order
 	rows     int         // rows in parts
-	retries  int         // per part
+	retries  int         // left, shared by the parts
 	shutdown bool        // ship under the shutdown deadline and a retired slot
 	health   *domainHealthLease
-	// healthParts counts parts holding the health frame (two once halved).
-	healthParts int
-	halvings    int             // parts halved after a 413, at most maxHalvings
-	carry       *challengeCarry // challenge minutes and loss rows this flush carries
+	// healthLeft counts health rows not yet settled, healthLost those lost.
+	healthLeft, healthLost int
+	halvings               int // parts halved after a 413, at most maxHalvings
 }
 
 // shipQueue is a small FIFO with drop-oldest overflow. One consumer
@@ -254,7 +253,7 @@ func (a *StatsApp) shipLoop() {
 			if j.shutdown {
 				metricRetiredShip.WithLabelValues("ok").Inc()
 			}
-		case !j.shutdown && a.tickCtx.Err() != nil:
+		case !j.shutdown && a.tickCtx.Err() != nil && len(j.parts) > 0:
 			// Retries ended by Stop: put the parts left back at the head and
 			// retry them under the shutdown deadline instead of dropping them.
 			a.shipQ.pushFront(j)
@@ -269,15 +268,27 @@ func (a *StatsApp) shipLoop() {
 	}
 }
 
-// shipParts ships j's parts in order, each with j's retry budget. A part the
-// app refuses as too large is halved in place: the app stores nothing from a
-// 413, so no row is sent twice. A single row, or a part refused once the
-// flush used maxHalvings, is dropped alone, as is a part refused for any
-// other reason. A transient failure returns with that part still first.
+// shipParts ships j's parts in order, sharing one retry budget and the
+// deadline a single body had: (retries+1) client timeouts plus the backoffs.
+// A part the app refuses as too large is halved in place: the app stores
+// nothing from a 413, so no row is sent twice. A single row, or a part
+// refused once the flush used maxHalvings, is dropped alone, as is a part
+// refused for any other reason; the first such error is returned once every
+// other part is settled. A transient failure returns with that part still
+// first.
 func (a *StatsApp) shipParts(ctx, wait context.Context, j *shipJob) error {
+	if budget := a.flushBudget(j.retries); budget > 0 {
+		d := time.Now().Add(budget)
+		var cancelCtx, cancelWait context.CancelFunc
+		ctx, cancelCtx = context.WithDeadline(ctx, d)
+		defer cancelCtx()
+		wait, cancelWait = context.WithDeadline(wait, d)
+		defer cancelWait()
+	}
+	var lost error
 	for len(j.parts) > 0 {
 		p := j.parts[0]
-		err := a.shipWithRetryWait(ctx, wait, p.body, j.retries)
+		err := a.shipWithRetryWait(ctx, wait, p.body, &j.retries)
 		if err != nil && !isPermanent(err) {
 			return err
 		}
@@ -285,9 +296,6 @@ func (a *StatsApp) shipParts(ctx, wait context.Context, j *shipJob) error {
 			if halves, herr := halve(p); herr == nil {
 				j.halvings++
 				j.parts = append(halves[:], j.parts[1:]...)
-				if p.marks&partHealth != 0 {
-					j.healthParts++
-				}
 				metricSplitBodies.Inc()
 				continue
 			}
@@ -300,14 +308,27 @@ func (a *StatsApp) shipParts(ctx, wait context.Context, j *shipJob) error {
 			if isTooLarge(err) {
 				metricTooLargeRows.Add(float64(p.rows))
 			}
-			result := ""
-			if j.shutdown {
-				result = shipFailureResult(ctx, err)
+			a.dropRows(p.rows, "", err)
+			if lost == nil {
+				lost = err
 			}
-			a.dropRows(p.rows, result, err)
 		}
 	}
-	return nil
+	return lost
+}
+
+// flushBudget is how long one body could take on main: every attempt to the
+// client timeout, and the backoffs between them. Zero (no client timeout)
+// sets no deadline.
+func (a *StatsApp) flushBudget(retries int) time.Duration {
+	if a.client.Timeout <= 0 {
+		return 0
+	}
+	d := time.Duration(retries+1) * a.client.Timeout
+	for i := 1; i <= retries; i++ {
+		d += backoff(i)
+	}
+	return d
 }
 
 // dropQueued counts every job still queued as dropped.

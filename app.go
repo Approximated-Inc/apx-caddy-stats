@@ -761,11 +761,11 @@ func (a *StatsApp) deliverRetiredHTTP() {
 		// Always drain (frees the buffers); ship only with a process-wide
 		// retired slot and under a deadline, so a hung ingest can't pile up
 		// goroutines and bodies across rapid reloads.
-		parts, _, health, carry, ok := a.drainAndEncodeCarry(true)
+		parts, _, health, ok := a.drainAndEncodeParts(true)
 		if !ok {
 			continue
 		}
-		j := newShipJob(parts, a.cfg.maxRetries, health, carry)
+		j := newShipJob(parts, a.cfg.maxRetries, health)
 		j.shutdown = true // retired: labels its failures like a shutdown ship
 		if !acquireRetiredSlot() {
 			a.dropRows(j.lose(domainHealthDropDelivery), "busy", nil)
@@ -1597,8 +1597,8 @@ func (a *StatsApp) flushLoop() {
 	for {
 		select {
 		case <-t.C:
-			if parts, _, health, carry, ok := a.drainAndEncodeCarry(false); ok {
-				a.enqueueShip(newShipJob(parts, a.cfg.maxRetries, health, carry))
+			if parts, _, health, ok := a.drainAndEncodeParts(false); ok {
+				a.enqueueShip(newShipJob(parts, a.cfg.maxRetries, health))
 			}
 		case <-a.stopCh:
 			a.tickCancel()
@@ -1613,9 +1613,9 @@ func (a *StatsApp) flushLoop() {
 			// bounded by shutdownDeadline; on process exit Stop waits for
 			// it (Fly's kill_timeout, 5 s, may cut it shorter).
 			a.beginShutdownShipping()
-			parts, _, health, carry, ok := a.drainAndEncodeCarry(false)
+			parts, _, health, ok := a.drainAndEncodeParts(false)
 			if ok {
-				j := newShipJob(parts, a.cfg.shutdownMaxRetries, health, carry)
+				j := newShipJob(parts, a.cfg.shutdownMaxRetries, health)
 				j.shutdown = true
 				a.enqueueShip(j)
 			}
@@ -1644,11 +1644,11 @@ func (a *StatsApp) flushOnce(maxRetries int) {
 // flushBatch is the synchronous drain + encode + ship, used by tests and
 // anything that must see the POST complete before returning.
 func (a *StatsApp) flushBatch(maxRetries int, httpOnly bool) {
-	parts, _, health, carry, ok := a.drainAndEncodeCarry(httpOnly)
+	parts, _, health, ok := a.drainAndEncodeParts(httpOnly)
 	if !ok {
 		return
 	}
-	j := newShipJob(parts, maxRetries, health, carry)
+	j := newShipJob(parts, maxRetries, health)
 	if err := a.shipParts(context.Background(), context.Background(), j); err != nil {
 		a.dropRows(j.lose(domainHealthDropDelivery), "", err)
 	}
@@ -1660,18 +1660,18 @@ func (a *StatsApp) flushBatch(maxRetries int, httpOnly bool) {
 // failed (the rows are then counted dropped here). A successful caller owns
 // the returned health lease until delivery or drop, including queue eviction.
 func (a *StatsApp) drainAndEncode(httpOnly bool) (body []byte, rowCount int, health *domainHealthLease, ok bool) {
-	parts, rowCount, health, _, ok := a.drainAndEncodeCarry(httpOnly)
+	parts, rowCount, health, ok := a.drainAndEncodeParts(httpOnly)
 	for _, p := range parts {
 		body = append(body, p.body...)
 	}
 	return body, rowCount, health, ok
 }
 
-// drainAndEncodeCarry drains and encodes into parts, in ship order (one
-// part unless the flush is over partLimits), plus the challenge carry,
-// which the shipping paths hand back to the loss map if its rows do not
-// arrive.
-func (a *StatsApp) drainAndEncodeCarry(httpOnly bool) (parts []batchPart, rowCount int, health *domainHealthLease, carry *challengeCarry, ok bool) {
+// drainAndEncodeParts drains and encodes into parts, in ship order (one
+// part unless the flush is over ingestLimits). Each part holds its share of
+// the challenge carry, which the shipping paths hand back to the loss map if
+// the part does not arrive.
+func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCount int, health *domainHealthLease, ok bool) {
 	perShardInitialCap := a.cfg.maxBuffer / (8 * shardCount)
 	if perShardInitialCap < 8 {
 		perShardInitialCap = 8
@@ -1717,7 +1717,7 @@ func (a *StatsApp) drainAndEncodeCarry(httpOnly bool) (parts []batchPart, rowCou
 	}
 	challengeSnap := a.challengeSnapshot()
 	challengeLossRows := takeChallengeLoss(a.ProxyServerIDValue)
-	carry = newChallengeCarry(a.ProxyServerIDValue, challengeSnap, challengeLossRows)
+	carry := newChallengeCarry(a.ProxyServerIDValue, challengeSnap, challengeLossRows)
 	edgeVerifySnap := a.edgeVerifySnapshot()
 	var healthFrame *domainHealthFrame
 	if a.domainHealthRetired.Load() {
@@ -1765,7 +1765,7 @@ func (a *StatsApp) drainAndEncodeCarry(httpOnly bool) (parts []batchPart, rowCou
 		len(ipSnap.prefix) == 0 && len(ipSnap.ipSni) == 0 &&
 		len(fpSnap) == 0 && len(fpIpSnap) == 0 && len(corazaSnap) == 0 &&
 		len(challengeSnap) == 0 && len(challengeLossRows) == 0 && len(edgeVerifySnap) == 0 && len(reqEventRows) == 0 && len(l4BlockSnap) == 0 && len(nodeStateRows) == 0 && healthRows == 0 {
-		return nil, 0, nil, nil, false
+		return nil, 0, nil, false
 	}
 
 	rowCount = len(snap) + len(uniqSnap) + len(l4SniSnap) +
@@ -1775,7 +1775,7 @@ func (a *StatsApp) drainAndEncodeCarry(httpOnly bool) (parts []batchPart, rowCou
 		len(challengeSnap) + len(challengeLossRows) + len(edgeVerifySnap) + len(reqEventRows) + len(l4BlockSnap) + len(nodeStateRows) + healthRows
 	metricBufferSize.Set(float64(rowCount))
 
-	parts, err := encodeBatchFn(batchParts{machineID: a.machineID, nodeStates: nodeStateRows, domainHealth: healthFrame, challengeLoss: challengeLossRows, limits: partLimits}, a.ProxyServerIDValue, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, l4BlockSnap)
+	parts, err := encodeBatchFn(batchParts{machineID: a.machineID, nodeStates: nodeStateRows, domainHealth: healthFrame, challengeLoss: challengeLossRows, limits: ingestLimits}, a.ProxyServerIDValue, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, l4BlockSnap)
 	if err != nil {
 		if healthFrame != nil {
 			healthFrame.lease.drop(domainHealthDropEncodeError)
@@ -1786,7 +1786,7 @@ func (a *StatsApp) drainAndEncodeCarry(httpOnly bool) (parts []batchPart, rowCou
 			a.logger.Warn("apx_stats: encode batch failed", zap.Error(err))
 		}
 		carry.fail()
-		return nil, 0, nil, nil, false
+		return nil, 0, nil, false
 	}
 	if healthFrame != nil {
 		rowCount += healthFrame.encodedRows - healthRows
@@ -1796,9 +1796,9 @@ func (a *StatsApp) drainAndEncodeCarry(httpOnly bool) (parts []batchPart, rowCou
 		}
 	}
 	if rowCount == 0 {
-		return nil, 0, nil, nil, false
+		return nil, 0, nil, false
 	}
-	return parts, rowCount, health, carry, true
+	return parts, rowCount, health, true
 }
 
 // dropRows counts a batch that will not ship. result, when set, labels the
@@ -1829,17 +1829,19 @@ func (a *StatsApp) shipWithRetry(body []byte) error {
 // context. Cancelling ctx cuts an in-flight POST and any backoff sleep at
 // once, which is what bounds Stop and retired shipping.
 func (a *StatsApp) shipWithRetryN(ctx context.Context, body []byte, maxRetries int) error {
-	return a.shipWithRetryWait(ctx, ctx, body, maxRetries)
+	return a.shipWithRetryWait(ctx, ctx, body, &maxRetries)
 }
 
 // shipWithRetryWait cuts attempts with ctx but stops retrying (backoff
 // sleeps, further attempts) as soon as wait is done, letting an in-flight
 // attempt finish. Cancelling a POST the ingest has already read would make
-// the retry double the batch.
-func (a *StatsApp) shipWithRetryWait(ctx, wait context.Context, body []byte, maxRetries int) error {
+// the retry double the batch. Each retry takes one from *retries, which the
+// parts of a flush share.
+func (a *StatsApp) shipWithRetryWait(ctx, wait context.Context, body []byte, retries *int) error {
 	var lastErr error
-	for attempt := 0; attempt <= maxRetries; attempt++ {
+	for attempt := 0; attempt == 0 || *retries > 0; attempt++ {
 		if attempt > 0 {
+			*retries--
 			t := time.NewTimer(backoff(attempt))
 			select {
 			case <-t.C:
@@ -1952,7 +1954,7 @@ type batchParts struct {
 	domainHealth *domainHealthFrame
 	// challengeLoss rows ship as challenge_loss, stamped with the lost minute.
 	challengeLoss []challengeLossEntry
-	// limits splits the flush into parts; zero keeps one body.
+	// limits splits a flush past them into parts; zero keeps one body.
 	limits batchLimits
 }
 
@@ -1961,8 +1963,7 @@ var encodeBatchFn = encodeBatchSplit
 
 // encodeBatchWith encodes one body, however large.
 func encodeBatchWith(parts batchParts, proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows []requestEventRow, blockSnapshots ...map[l4BlockKey]uint64) ([]byte, error) {
-	parts.limits = batchLimits{}
-	out, err := encodeBatchSplit(parts, proxyServerID, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, blockSnapshots...)
+	out, err := encodeRowsTo(newPartWriter(batchLimits{}, batchLimits{}), parts, proxyServerID, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, blockSnapshots...)
 	if err != nil {
 		return nil, err
 	}
@@ -1972,7 +1973,20 @@ func encodeBatchWith(parts batchParts, proxyServerID uint32, flushTs uint32, sna
 // encodeBatchSplit encodes the flush into parts under parts.limits, in ship
 // order (see partWriter.finish).
 func encodeBatchSplit(parts batchParts, proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows []requestEventRow, blockSnapshots ...map[l4BlockKey]uint64) ([]batchPart, error) {
-	gz := newPartWriter(parts.limits)
+	encode := func(gz *partWriter) ([]batchPart, error) {
+		return encodeRowsTo(gz, parts, proxyServerID, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, blockSnapshots...)
+	}
+	// First as the one body main sends; only a flush past the limits is
+	// encoded again into parts (the first try stops at the limit, so it
+	// holds at most one body's worth).
+	out, err := encode(newPartWriter(batchLimits{}, parts.limits))
+	if err == errOverLimits {
+		out, err = encode(newPartWriter(parts.limits, batchLimits{}))
+	}
+	return out, err
+}
+
+func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows []requestEventRow, blockSnapshots ...map[l4BlockKey]uint64) ([]batchPart, error) {
 	for k, c := range snap {
 		if err := encodeRow(gz, proxyServerID, k, c); err != nil {
 			return nil, err
@@ -2035,20 +2049,21 @@ func encodeBatchSplit(parts batchParts, proxyServerID uint32, flushTs uint32, sn
 			return nil, err
 		}
 	}
-	gz.mark = partChallenge
 	for k, count := range challengeSnap {
 		// Minute the outcome was recorded (k.tsMin), not the flush minute.
 		if err := encodeChallengeAttemptRow(gz, proxyServerID, k, count); err != nil {
 			return nil, err
 		}
+		if !isChallengePageOutcome(k.outcome, k.source) {
+			gz.cur.minutes = addMinute(gz.cur.minutes, proxyServerID, k.tsMin, count)
+		}
 	}
-	gz.mark = partChallengeLoss
 	for _, e := range parts.challengeLoss {
 		if err := encodeChallengeLossRow(gz, e); err != nil {
 			return nil, err
 		}
+		gz.cur.losses = append(gz.cur.losses, e)
 	}
-	gz.mark = 0
 	for k, count := range edgeVerifySnap {
 		// Minute stamped at flush time (the key carries no ts) — same
 		// convention as the challenge-attempt track.
@@ -2073,9 +2088,11 @@ func encodeBatchSplit(parts batchParts, proxyServerID uint32, flushTs uint32, sn
 			return nil, err
 		}
 	}
-	gz.mark = partHealth
 	if err := parts.domainHealth.writeTo(gz); err != nil {
 		return nil, err
+	}
+	if parts.domainHealth != nil {
+		gz.cur.health += parts.domainHealth.encodedRows
 	}
 	return gz.finish()
 }

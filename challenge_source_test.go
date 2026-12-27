@@ -236,10 +236,10 @@ func drainRows(t *testing.T, a *StatsApp, minute uint32, keys ...challengeAttemp
 	for _, k := range keys {
 		a.RecordChallengeAttempt(k)
 	}
-	parts, _, health, carry, ok := a.drainAndEncodeCarry(false)
+	parts, _, health, ok := a.drainAndEncodeParts(false)
 	require.True(t, ok)
 	t.Cleanup(func() { health.release() })
-	return newShipJob(parts, 0, health, carry)
+	return newShipJob(parts, 0, health)
 }
 
 func recordAndDrain(t *testing.T, a *StatsApp, minute uint32, ip, outcome string) *shipJob {

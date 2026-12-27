@@ -34,6 +34,9 @@ type limitIngest struct {
 	// status, when set, sees the nth POST (from 1) once its body is read and
 	// answers it instead unless it returns 0.
 	status func(n int, r *http.Request) int
+	// fits, when set, sees the inflated body of a POST within the limits and
+	// answers it instead unless it returns 0.
+	fits func(raw []byte) int
 
 	mu       sync.Mutex
 	posts    int
@@ -85,6 +88,12 @@ func (f *limitIngest) serve(w http.ResponseWriter, r *http.Request) {
 	if len(raw) > f.maxRaw {
 		f.refuse(w)
 		return
+	}
+	if f.fits != nil {
+		if s := f.fits(raw); s != 0 {
+			w.WriteHeader(s)
+			return
+		}
 	}
 	b := limitBody{gz: len(body), raw: len(raw), types: map[string]int{}}
 	f.mu.Lock()
@@ -196,17 +205,13 @@ func recordEvidenceFlood(a *StatsApp, n int) {
 }
 
 // requireDelivered checks every row arrived once, nothing was dropped and
-// every body kept the quarter margin under both app limits.
+// no body was refused.
 func requireDelivered(t *testing.T, a *StatsApp, f *limitIngest, rows int) []limitBody {
 	t.Helper()
 	require.Zero(t, a.Dropped(), "rows dropped")
 	require.Equal(t, rows, f.rowsOnce(t))
-	bodies := f.bodies()
-	for i, b := range bodies {
-		require.LessOrEqual(t, b.gz, 12<<20, "body %d gzipped", i)
-		require.LessOrEqual(t, b.raw, 48<<20, "body %d inflated", i)
-	}
-	return bodies
+	require.Zero(t, f.refused, "a body was refused as too large")
+	return f.bodies()
 }
 
 func TestWireFlood40815RowsShipsUnderBothLimits(t *testing.T) {
@@ -214,9 +219,7 @@ func TestWireFlood40815RowsShipsUnderBothLimits(t *testing.T) {
 	a := floodApp(t, f.srv.URL)
 	recordWireFlood(a, 40_815)
 	a.flushBatch(0, false)
-	bodies := requireDelivered(t, a, f, 40_815)
-	require.Len(t, bodies, 2)
-	require.Zero(t, f.refused)
+	require.Len(t, requireDelivered(t, a, f, 40_815), 1, "it fits: the one body main sends")
 }
 
 // One body of floodGzipFit rows is the largest that fits 16 MiB gzipped;
@@ -236,13 +239,15 @@ func TestGzipLimitExactBoundary(t *testing.T) {
 	require.LessOrEqual(t, sizes[floodGzipFit], appMaxBody, "precondition: fits as one body")
 	require.Greater(t, sizes[floodGzipFit+1], appMaxBody, "precondition: one row more does not")
 
-	for _, n := range []int{floodGzipFit, floodGzipFit + 1} {
+	// What fits goes as the one body main sends: a second POST would only
+	// spend the app's batch rate limit.
+	for n, bodies := range map[int]int{floodGzipFit: 1, floodGzipFit + 1: 2} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			f := newLimitIngest(t, appMaxBody, appMaxRaw)
 			a := floodApp(t, f.srv.URL)
 			recordWireFlood(a, n)
 			a.flushBatch(0, false)
-			requireDelivered(t, a, f, n)
+			require.Len(t, requireDelivered(t, a, f, n), bodies)
 		})
 	}
 }
@@ -291,7 +296,7 @@ func rawFloodRows(t *testing.T, ps uint32, target int) []requestEventRow {
 }
 
 func TestRawLimitExactBoundary(t *testing.T) {
-	for _, target := range []int{appMaxRaw, appMaxRaw + 1} {
+	for target, bodies := range map[int]int{appMaxRaw: 1, appMaxRaw + 1: 2} {
 		t.Run(fmt.Sprint(target), func(t *testing.T) {
 			f := newLimitIngest(t, appMaxBody, appMaxRaw)
 			a := floodApp(t, f.srv.URL)
@@ -300,7 +305,7 @@ func TestRawLimitExactBoundary(t *testing.T) {
 				a.RecordRequestEvent(r)
 			}
 			a.flushBatch(0, false)
-			requireDelivered(t, a, f, len(rows))
+			require.Len(t, requireDelivered(t, a, f, len(rows)), bodies)
 		})
 	}
 }

@@ -3,6 +3,9 @@ package apxstats
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"math/rand"
 	"net/http"
@@ -13,22 +16,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// bodyJob wraps one encoded body as a job, marked as holding health rows
-// when health is set.
+// bodyJob wraps one encoded body as a job, holding health's rows when
+// health is set.
 func bodyJob(body []byte, rows int, health *domainHealthLease) *shipJob {
 	p := batchPart{body: body, rows: rows}
 	if health != nil {
-		p.marks = partHealth
+		p.health = int(health.records)
 	}
-	return newShipJob([]batchPart{p}, 0, health, nil)
+	return newShipJob([]batchPart{p}, 0, health)
 }
 
 // smallParts makes flushes split at raw bytes inflated.
 func smallParts(t *testing.T, raw int) {
 	t.Helper()
-	old := partLimits
-	partLimits = batchLimits{raw: raw, gz: 1 << 30}
-	t.Cleanup(func() { partLimits = old })
+	old := ingestLimits
+	ingestLimits = batchLimits{raw: raw, gz: 1 << 30}
+	t.Cleanup(func() { ingestLimits = old })
 }
 
 func inflate(t *testing.T, body []byte) []byte {
@@ -57,7 +60,7 @@ func TestFlushUnderLimitsIsOneUnchangedBody(t *testing.T) {
 	a := floodApp(t, "http://not-used.invalid")
 	recordWireFlood(a, 2_000)
 	rows, _ := a.requestEvents.drain()
-	parts, err := encodeBatchSplit(batchParts{limits: partLimits}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
+	parts, err := encodeBatchSplit(batchParts{limits: ingestLimits}, 42, 1, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
 	require.NoError(t, err)
 	require.Len(t, parts, 1)
 	require.Equal(t, 2_000, parts[0].rows)
@@ -74,7 +77,7 @@ func TestFlushUnderLimitsIsOneUnchangedBody(t *testing.T) {
 func TestPartWriterRawLimitExactBoundary(t *testing.T) {
 	row := []byte(strings.Repeat("x", 99) + "\n")
 	write := func(rows ...[]byte) []batchPart {
-		w := newPartWriter(batchLimits{raw: 3 * len(row), gz: 1 << 30})
+		w := newPartWriter(batchLimits{raw: 3 * len(row), gz: 1 << 30}, batchLimits{})
 		for _, r := range rows {
 			_, err := w.Write(r)
 			require.NoError(t, err)
@@ -102,7 +105,7 @@ func TestPartWriterRawLimitExactBoundary(t *testing.T) {
 func TestPartWriterGzipLimit(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	lim := 3 << 20
-	w := newPartWriter(batchLimits{raw: 1 << 30, gz: lim})
+	w := newPartWriter(batchLimits{raw: 1 << 30, gz: lim}, batchLimits{})
 	for range 2_000 {
 		_, err := io.WriteString(w, randomText(rng, 4095)+"\n")
 		require.NoError(t, err)
@@ -129,12 +132,134 @@ func TestHalveSplitsAtTheMiddleRow(t *testing.T) {
 		_, _ = io.WriteString(gz, r+"\n")
 	}
 	require.NoError(t, gz.Close())
-	halves, err := halve(batchPart{body: buf.Bytes(), rows: 5, marks: partHealth})
+	halves, err := halve(batchPart{body: buf.Bytes(), rows: 5})
 	require.NoError(t, err)
-	require.Equal(t, "a\n"+long+"\n", string(inflate(t, halves[0].body)))
-	require.Equal(t, "c\nd\ne\n", string(inflate(t, halves[1].body)))
-	require.Equal(t, []int{2, 3}, []int{halves[0].rows, halves[1].rows})
-	require.Equal(t, partHealth, halves[1].marks)
+	require.Equal(t, "c\nd\ne\n", string(inflate(t, halves[0].body)), "the later half ships first")
+	require.Equal(t, "a\n"+long+"\n", string(inflate(t, halves[1].body)))
+	require.Equal(t, []int{3, 2}, []int{halves[0].rows, halves[1].rows})
+}
+
+// The first, unsplit encode stops as soon as the body is past either limit.
+func TestPartWriterAbortsPastLimits(t *testing.T) {
+	row := []byte(strings.Repeat("x", 99) + "\n")
+	w := newPartWriter(batchLimits{}, batchLimits{raw: 3 * len(row), gz: 1 << 30})
+	for range 3 {
+		_, err := w.Write(row)
+		require.NoError(t, err)
+	}
+	_, err := w.Write(row)
+	require.ErrorIs(t, err, errOverLimits)
+
+	rng := rand.New(rand.NewSource(2))
+	w = newPartWriter(batchLimits{}, batchLimits{raw: 1 << 30, gz: 2048})
+	_, err = io.WriteString(w, randomText(rng, 3000)+"\n")
+	require.NoError(t, err)
+	_, err = w.finish()
+	require.ErrorIs(t, err, errOverLimits, "a body over the gzip limit only once closed")
+}
+
+// Past max (one row larger than a part) the buffer doubles, so a huge row
+// is not copied once per compressor write.
+func TestPartBufDoublesPastMax(t *testing.T) {
+	b := &partBuf{max: 64 << 10}
+	grows, last := 0, 0
+	chunk := make([]byte, 250)
+	for range (4 << 20) / len(chunk) {
+		_, _ = b.Write(chunk)
+		if cap(b.b) != last {
+			grows, last = grows+1, cap(b.b)
+		}
+	}
+	require.Less(t, grows, 20)
+}
+
+// challengeFlush records challenge rows over two minutes, page outcomes
+// among them, and two pending loss rows.
+func challengeFlush(t *testing.T, a *StatsApp, n int) {
+	t.Helper()
+	ps := a.ProxyServerIDValue
+	addChallengeLoss(ps, 28_999_990, 2)
+	addChallengeLoss(ps, 28_999_991, 1)
+	for i := range n {
+		pinChallengeMinute(t, 29_000_000+uint32(i%2))
+		outcome, source := "passed", "automatic"
+		if i%5 == 0 {
+			outcome, source = "issued_page", ""
+		}
+		a.RecordChallengeAttempt(challengeAttemptKey{vhost: "v", ip: fmt.Sprintf("10.0.%d.%d", i/250, i%250), outcome: outcome, source: source})
+	}
+}
+
+// bodyLoss reads back the loss a lost body should return: the minutes of
+// its non-page challenge rows and its loss rows.
+func bodyLoss(t *testing.T, raw []byte, into map[challengeLossKey]uint64) {
+	t.Helper()
+	for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+		var r struct {
+			Type     string `json:"_type"`
+			Ts       string `json:"ts"`
+			PS       uint32 `json:"proxy_server_id"`
+			Outcome  string `json:"outcome"`
+			Source   string `json:"source"`
+			Attempts uint64 `json:"attempt_count"`
+			Lost     uint64 `json:"lost_count"`
+		}
+		require.NoError(t, json.Unmarshal(line, &r))
+		ts, err := time.Parse(time.RFC3339, r.Ts)
+		if err != nil {
+			continue
+		}
+		k := challengeLossKey{ps: r.PS, minute: uint32(ts.Unix() / 60)}
+		switch {
+		case r.Type == "challenge_loss":
+			into[k] += r.Lost
+		case r.Type == "challenge_attempt" && !isChallengePageOutcome(r.Outcome, r.Source):
+			into[k] += r.Attempts
+		}
+	}
+}
+
+// Each half of a part notes what its own rows hold, the same as the encoder
+// notes for the part as a whole.
+func TestHalveNotesEachHalfsOwnRows(t *testing.T) {
+	domainHealthBudgetGuard(t)
+	a := floodApp(t, "http://not-used.invalid")
+	challengeFlush(t, a, 40)
+	recordHealthKeys(a, 0, 30)
+	a.Record(Key{VhostID: 1, Status: 200}, CounterDelta{})
+	parts, _, health, ok := a.drainAndEncodeParts(false)
+	require.True(t, ok)
+	t.Cleanup(func() { health.release() })
+	require.Len(t, parts, 1)
+	whole := parts[0]
+	var read batchPart
+	for _, line := range bytes.SplitAfter(inflate(t, whole.body), []byte("\n")) {
+		if len(line) > 0 {
+			require.NoError(t, read.note(line))
+		}
+	}
+	require.Equal(t, 30, whole.health)
+	require.Equal(t, whole.health, read.health)
+	require.ElementsMatch(t, whole.minutes, read.minutes)
+	require.ElementsMatch(t, whole.losses, read.losses)
+
+	halves, err := halve(whole)
+	require.NoError(t, err)
+	sum := map[challengeLossKey]uint64{}
+	for _, h := range halves {
+		want := map[challengeLossKey]uint64{}
+		bodyLoss(t, inflate(t, h.body), want)
+		got := map[challengeLossKey]uint64{}
+		for _, e := range append(append([]challengeLossEntry{}, h.minutes...), h.losses...) {
+			got[challengeLossKey{ps: e.ps, minute: e.minute}] += e.count
+			sum[challengeLossKey{ps: e.ps, minute: e.minute}] += e.count
+		}
+		require.Equal(t, want, got)
+	}
+	whole.fail()
+	require.Equal(t, lossSnapshot(), sum, "the halves hold what the part held")
+	require.Equal(t, 30, halves[0].health+halves[1].health)
+	require.Equal(t, 30, halves[0].health, "the health rows are in the later half")
 }
 
 const splitFlushRows = 900 + 300 + 1 + 50
@@ -234,13 +359,13 @@ func TestSplitFlushStopHalfwayRequeuesTheRest(t *testing.T) {
 	a := floodApp(t, f.srv.URL)
 	a.cfg.shutdownMaxRetries = 1
 	splitFlush(t, a)
-	parts, _, health, carry, ok := a.drainAndEncodeCarry(false)
+	parts, _, health, ok := a.drainAndEncodeParts(false)
 	require.True(t, ok)
 	require.Greater(t, len(parts), 2)
 	a.startShipper()
 	t.Cleanup(a.tickCancel)
 	t.Cleanup(a.attemptCancel)
-	a.enqueueShip(newShipJob(parts, 0, health, carry))
+	a.enqueueShip(newShipJob(parts, 0, health))
 	a.shipQ.close()
 	<-entered
 	a.tickCancel()
@@ -273,14 +398,14 @@ func TestSplitFlushDeadlineDropsTheRest(t *testing.T) {
 	a := floodApp(t, f.srv.URL)
 	a.cfg.shutdownDeadline = 300 * time.Millisecond
 	splitFlush(t, a)
-	parts, _, health, carry, ok := a.drainAndEncodeCarry(false)
+	parts, _, health, ok := a.drainAndEncodeParts(false)
 	require.True(t, ok)
 	// Health ships first; move it last so the deadline is what loses it.
 	parts = append(parts[1:], parts[0])
 	first := parts[0].rows
 	before := counterValue(metricRetiredShip.WithLabelValues("deadline"))
 	healthDrops := counterValue(metricDomainHealthDrops.WithLabelValues("delivery"))
-	runShutdownShipLoop(t, a, newShipJob(parts, 0, health, carry))
+	runShutdownShipLoop(t, a, newShipJob(parts, 0, health))
 	delivered := f.rowsOnce(t)
 	require.Equal(t, first, delivered)
 	require.EqualValues(t, splitFlushRows-delivered, a.Dropped())
@@ -288,49 +413,31 @@ func TestSplitFlushDeadlineDropsTheRest(t *testing.T) {
 	require.Equal(t, healthDrops+50, counterValue(metricDomainHealthDrops.WithLabelValues("delivery")))
 }
 
-func TestSettleHalvedHealthPartDropsLeaseOnce(t *testing.T) {
+func TestSettleHealthByItsRows(t *testing.T) {
 	domainHealthBudgetGuard(t)
 	domainHealthCredits.Add(10)
 	lease := &domainHealthLease{records: 10}
-	j := newShipJob([]batchPart{{rows: 4, marks: partHealth}, {rows: 6}}, 0, lease, nil)
-	require.Equal(t, 1, j.healthParts)
-	j.healthParts++ // halved
+	j := newShipJob([]batchPart{{rows: 5, health: 5}, {rows: 6}, {rows: 5, health: 5}}, 0, lease)
 	before := counterValue(metricDomainHealthDrops.WithLabelValues("delivery"))
-	j.settle(batchPart{rows: 2, marks: partHealth}, true, domainHealthDropDelivery)
-	require.False(t, lease.released.Load(), "the other half is still out")
-	j.settle(batchPart{rows: 2, marks: partHealth}, false, domainHealthDropDelivery)
-	require.True(t, lease.released.Load())
-	require.Equal(t, before+10, counterValue(metricDomainHealthDrops.WithLabelValues("delivery")))
-	j.parts = j.parts[1:]
-	j.lose(domainHealthDropDelivery)
-	require.Equal(t, before+10, counterValue(metricDomainHealthDrops.WithLabelValues("delivery")))
-}
-
-// A lost part returns only the carry it held: challenge minutes for a part
-// of attempts, loss rows for a part of losses.
-func TestSettleReturnsOnlyTheLostPartsCarry(t *testing.T) {
-	resetChallengeLoss(t)
-	carry := &challengeCarry{
-		minutes: []challengeLossEntry{{ps: 42, minute: 10, count: 1}},
-		losses:  []challengeLossEntry{{ps: 42, minute: 5, count: 2}},
-	}
-	j := newShipJob([]batchPart{{rows: 1, marks: partChallengeLoss}, {rows: 1, marks: partChallenge}}, 0, nil, carry)
-	j.settle(j.parts[0], true, domainHealthDropDelivery)
 	j.settle(j.parts[1], false, domainHealthDropDelivery)
-	require.Equal(t, map[challengeLossKey]uint64{{ps: 42, minute: 10}: 1}, lossSnapshot(), "delivered loss rows are not sent again")
-	j.parts = j.parts[1:]
-	j.lose(domainHealthDropDelivery)
-	require.Equal(t, map[challengeLossKey]uint64{{ps: 42, minute: 10}: 1}, lossSnapshot(), "minutes go back once")
+	require.False(t, lease.released.Load(), "a lost part without health rows leaves the lease")
+	j.settle(j.parts[0], false, domainHealthDropDelivery)
+	require.False(t, lease.released.Load(), "credits stay held while health rows are out")
+	require.Equal(t, int64(10), domainHealthCredits.Load())
+	j.settle(j.parts[2], true, domainHealthDropDelivery)
+	require.True(t, lease.released.Load())
+	require.Zero(t, domainHealthCredits.Load())
+	require.Equal(t, before+5, counterValue(metricDomainHealthDrops.WithLabelValues("delivery")), "only the lost rows count")
 }
 
 // A split flush is one queue entry: its parts never evict each other.
 func TestSplitFlushIsOneQueueEntry(t *testing.T) {
 	a := newTestApp(t, "http://not-used.invalid", "key")
 	a.shipQ = newShipQueue()
-	a.enqueueShip(newShipJob([]batchPart{{rows: 1}, {rows: 2}, {rows: 3}}, 0, nil, nil))
-	a.enqueueShip(newShipJob([]batchPart{{rows: 4}}, 0, nil, nil))
+	a.enqueueShip(newShipJob([]batchPart{{rows: 1}, {rows: 2}, {rows: 3}}, 0, nil))
+	a.enqueueShip(newShipJob([]batchPart{{rows: 4}}, 0, nil))
 	require.Zero(t, a.Dropped())
-	a.enqueueShip(newShipJob([]batchPart{{rows: 5}}, 0, nil, nil))
+	a.enqueueShip(newShipJob([]batchPart{{rows: 5}}, 0, nil))
 	require.EqualValues(t, 6, a.Dropped(), "the oldest flush goes whole")
 }
 
@@ -346,23 +453,175 @@ func TestTooLargeSingleRowIsCounted(t *testing.T) {
 	require.Equal(t, 1, f.posts, "one row is not halved")
 }
 
-// Both halves of a refused health part hold its lease: one lost half drops
-// it, even after the other arrived.
-func TestHalvedHealthPartLostHalfDropsLease(t *testing.T) {
+// refuseUnless answers 400 to bodies that fit but hold no row of kind.
+func refuseUnless(kind string) func([]byte) int {
+	return func(raw []byte) int {
+		if bytes.Contains(raw, []byte(`"_type":"`+kind+`"`)) {
+			return 0
+		}
+		return 400
+	}
+}
+
+// Halves of a refused body settle by their own rows: a lost half without
+// health rows keeps the health lease for the half that holds them.
+func TestLostHalfWithoutHealthKeepsTheLease(t *testing.T) {
 	domainHealthBudgetGuard(t)
-	f := newLimitIngest(t, 36<<10, appMaxRaw)
-	f.status = func(n int, _ *http.Request) int {
-		if n == 3 {
+	f := newLimitIngest(t, 2<<10, appMaxRaw)
+	f.fits = refuseUnless("domain_health")
+	a := floodApp(t, f.srv.URL)
+	for i := 1; i <= 900; i++ {
+		a.Record(Key{VhostID: uint32(i), Status: 200, Method: "GET"}, CounterDelta{BytesIn: 1})
+	}
+	recordHealthKeys(a, 0, 50)
+	before := counterValue(metricDomainHealthDrops.WithLabelValues("delivery"))
+	a.flushBatch(0, false)
+	require.Positive(t, f.refused)
+	delivered := 0
+	for _, b := range f.bodies() {
+		delivered += b.types["domain_health"]
+	}
+	require.Equal(t, 50, delivered)
+	require.Equal(t, before, counterValue(metricDomainHealthDrops.WithLabelValues("delivery")))
+	require.Zero(t, domainHealthCredits.Load())
+}
+
+// A lost half returns only its own challenge carry: the half holding the
+// challenge rows arrived, so nothing goes back to the loss map.
+func TestLostHalfReturnsOnlyItsChallengeCarry(t *testing.T) {
+	f := newLimitIngest(t, 64<<10, appMaxRaw)
+	f.fits = refuseUnless("challenge_attempt")
+	a := floodApp(t, f.srv.URL)
+	challengeFlush(t, a, 10)
+	recordWireFlood(a, 300)
+	a.flushBatch(0, false)
+	require.Positive(t, f.refused)
+	require.Positive(t, a.Dropped())
+	require.Empty(t, lossSnapshot())
+}
+
+// Planned parts: a lost part returns exactly the minutes and loss rows of
+// its own rows, whichever minutes other parts delivered.
+func TestLostPartReturnsExactlyItsChallengeRows(t *testing.T) {
+	smallParts(t, 16<<10)
+	f := newLimitIngest(t, appMaxBody, appMaxRaw)
+	want := map[challengeLossKey]uint64{}
+	n := 0
+	f.fits = func(raw []byte) int {
+		if !bytes.Contains(raw, []byte(`"_type":"challenge_`)) {
+			return 0
+		}
+		if n++; n%2 == 0 {
+			bodyLoss(t, raw, want)
 			return 400
 		}
 		return 0
 	}
 	a := floodApp(t, f.srv.URL)
-	recordWireFlood(a, 100)
-	recordHealthKeys(a, 0, 50)
-	before := counterValue(metricDomainHealthDrops.WithLabelValues("delivery"))
+	challengeFlush(t, a, 600)
 	a.flushBatch(0, false)
-	require.Equal(t, 3, f.posts)
-	require.EqualValues(t, 150-f.rowsOnce(t), a.Dropped())
-	require.Equal(t, before+50, counterValue(metricDomainHealthDrops.WithLabelValues("delivery")))
+	require.GreaterOrEqual(t, n, 4)
+	require.NotEmpty(t, want)
+	require.Equal(t, want, lossSnapshot())
+}
+
+// The 413 path ships the later half first, as planned parts do: evidence
+// before counters.
+func TestHalvesShipEvidenceFirst(t *testing.T) {
+	f := newLimitIngest(t, 64<<10, appMaxRaw)
+	a := floodApp(t, f.srv.URL)
+	for i := 1; i <= 900; i++ {
+		a.Record(Key{VhostID: uint32(i), Status: 200, Method: "GET"}, CounterDelta{BytesIn: 1})
+	}
+	recordWireFlood(a, 300)
+	a.flushBatch(0, false)
+	require.Positive(t, f.refused)
+	bodies := f.bodies()
+	lastEvidence, firstCounter := -1, len(bodies)
+	for i, b := range bodies {
+		if b.types["request_event"] > 0 {
+			lastEvidence = i
+		}
+		if b.types["counter"] > 0 && i < firstCounter {
+			firstCounter = i
+		}
+	}
+	require.Positive(t, bodies[0].types["request_event"])
+	require.LessOrEqual(t, lastEvidence, firstCounter)
+}
+
+// The parts of a flush share one retry budget: a part that used the
+// retries leaves none for the next.
+func TestSplitFlushSharesOneRetryBudget(t *testing.T) {
+	domainHealthBudgetGuard(t)
+	f := newLimitIngest(t, appMaxBody, appMaxRaw)
+	f.status = func(n int, _ *http.Request) int {
+		if n%2 == 1 {
+			return 503
+		}
+		return 0
+	}
+	a := floodApp(t, f.srv.URL)
+	splitFlush(t, a)
+	a.flushBatch(2, false)
+	require.Equal(t, 5, f.posts, "two parts with a retry each, then the third has none")
+	require.EqualValues(t, splitFlushRows-f.rowsOnce(t), a.Dropped())
+	require.Positive(t, a.Dropped())
+}
+
+// A split flush ends by the deadline one body had: nothing queued behind it
+// waits longer than on main.
+func TestSplitFlushKeepsOneBodysDeadline(t *testing.T) {
+	domainHealthBudgetGuard(t)
+	f := newLimitIngest(t, appMaxBody, appMaxRaw)
+	f.status = func(int, *http.Request) int {
+		time.Sleep(60 * time.Millisecond)
+		return 0
+	}
+	a := floodApp(t, f.srv.URL)
+	a.client.Timeout = 150 * time.Millisecond
+	splitFlush(t, a)
+	parts, _, health, ok := a.drainAndEncodeParts(false)
+	require.True(t, ok)
+	require.Greater(t, len(parts), 6, "precondition: longer than the deadline without it")
+	j := newShipJob(parts, 0, health)
+	start := time.Now()
+	err := a.shipParts(context.Background(), context.Background(), j)
+	require.Less(t, time.Since(start), 300*time.Millisecond)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Positive(t, f.rowsOnce(t))
+	require.NotEmpty(t, j.parts)
+	a.dropRows(j.lose(domainHealthDropDelivery), "", err)
+}
+
+// A shutdown flush with one refused part counts one outcome.
+func TestShutdownSplitFlushCountsOneOutcome(t *testing.T) {
+	domainHealthBudgetGuard(t)
+	f := newLimitIngest(t, appMaxBody, appMaxRaw)
+	f.status = func(n int, _ *http.Request) int {
+		if n == 2 {
+			return 400
+		}
+		return 0
+	}
+	a := floodApp(t, f.srv.URL)
+	splitFlush(t, a)
+	parts, _, health, ok := a.drainAndEncodeParts(false)
+	require.True(t, ok)
+	okBefore := counterValue(metricRetiredShip.WithLabelValues("ok"))
+	permBefore := counterValue(metricRetiredShip.WithLabelValues("permanent"))
+	runShutdownShipLoop(t, a, newShipJob(parts, 0, health))
+	require.Equal(t, okBefore, counterValue(metricRetiredShip.WithLabelValues("ok")))
+	require.Equal(t, permBefore+1, counterValue(metricRetiredShip.WithLabelValues("permanent")))
+}
+
+// An ingest that refuses every body as too large ends after maxHalvings.
+func TestPersistent413IsBounded(t *testing.T) {
+	f := newLimitIngest(t, 2<<10, appMaxRaw)
+	a := floodApp(t, f.srv.URL)
+	recordWireFlood(a, 500)
+	a.flushBatch(0, false)
+	require.LessOrEqual(t, f.posts, 1+2*maxHalvings)
+	require.EqualValues(t, 500-f.rowsOnce(t), a.Dropped())
+	require.Positive(t, a.Dropped())
 }

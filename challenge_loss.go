@@ -111,27 +111,17 @@ type challengeCarry struct {
 
 // fail returns the carry to the loss map after a drop or failed delivery.
 // Nil-safe.
-func (c *challengeCarry) fail() { c.failSome(true, true) }
-
-// failSome returns the minutes, the loss rows or both, each at most once: a
-// split flush returns only what a lost part held. A lost part of challenge
-// rows returns every minute of the flush, which only marks more windows.
-func (c *challengeCarry) failSome(minutes, losses bool) {
+func (c *challengeCarry) fail() {
 	if c == nil {
 		return
 	}
-	if minutes {
-		for _, e := range c.minutes {
-			addChallengeLoss(e.ps, e.minute, e.count)
-		}
-		c.minutes = nil
+	for _, e := range c.minutes {
+		addChallengeLoss(e.ps, e.minute, e.count)
 	}
-	if losses {
-		for _, e := range c.losses {
-			addChallengeLoss(e.ps, e.minute, e.count)
-		}
-		c.losses = nil
+	for _, e := range c.losses {
+		addChallengeLoss(e.ps, e.minute, e.count)
 	}
+	c.minutes, c.losses = nil, nil
 }
 
 // newChallengeCarry summarises a drained challenge snapshot plus the loss
