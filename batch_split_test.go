@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"strings"
 	"sort"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -907,35 +906,6 @@ func TestHeldGroupIsNeverCut(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, parts, 2)
 	require.Equal(t, 4, parts[0].rows, "the held group stays in the first part")
-}
-
-// Parts waiting to ship are charged to the memory governor until settled.
-func TestHeldPartsAreChargedToTheGovernor(t *testing.T) {
-	f := newLimitIngest(t, appMaxBody, appMaxRaw)
-	a := floodApp(t, f.srv.URL)
-	require.NotNil(t, a.memGov)
-	base := a.memGov.heldBytes.Load()
-	var second atomic.Int64
-	f.stored = func(n int) {
-		if n == 2 {
-			second.Store(a.memGov.heldBytes.Load())
-		}
-	}
-	// The second body sits in a buffer four times its size: what it holds
-	// is charged, not what it sends.
-	small := gzipRows(t, "bb")
-	held := append(make([]byte, 0, 4*len(small)), small...)
-	j := a.newAppShipJob([]batchPart{{body: gzipRows(t, "a"), rows: 1}, {body: held, rows: 1}}, 0, nil)
-	last := int64(cap(held))
-	require.Equal(t, base+int64(cap(j.parts[0].body))+last, a.memGov.heldBytes.Load())
-	require.NoError(t, a.shipParts(context.Background(), context.Background(), j))
-	require.Equal(t, base+last, second.Load(), "a shipped part is no longer charged")
-	require.Equal(t, base, a.memGov.heldBytes.Load())
-
-	j = a.newAppShipJob([]batchPart{{body: gzipRows(t, "c"), rows: 1}}, 0, nil)
-	require.Greater(t, a.memGov.heldBytes.Load(), base)
-	j.lose(domainHealthDropDelivery)
-	require.Equal(t, base, a.memGov.heldBytes.Load())
 }
 
 func gzipRows(t *testing.T, rows ...string) []byte {

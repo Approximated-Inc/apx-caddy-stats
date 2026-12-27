@@ -43,34 +43,9 @@ type shipJob struct {
 	// healthLeft counts health rows not yet settled, healthLost those lost.
 	healthLeft, healthLost int
 	halvings               int // parts halved after a 413, at most maxHalvings
-	// gov is charged the bytes of the parts still held, so a flood waiting
-	// to ship counts against the buffers' memory share.
-	gov     *memGovernor
-	charged int
 	// final: the flush drained at Stop. It ships ahead of every job
 	// waiting, parts put back by Stop included.
 	final bool
-}
-
-// newAppShipJob is newShipJob charged to the app's memory governor.
-func (a *StatsApp) newAppShipJob(parts []batchPart, retries int, health *domainHealthLease) *shipJob {
-	j := newShipJob(parts, retries, health)
-	j.gov = a.memGov
-	j.account()
-	return j
-}
-
-// account brings the governor's charge to the bytes j still holds.
-func (j *shipJob) account() {
-	if j.gov == nil {
-		return
-	}
-	n := 0
-	for _, p := range j.parts {
-		n += cap(p.body) // what it holds, not what it sends
-	}
-	j.gov.charge(n - j.charged)
-	j.charged = n
 }
 
 // shipQueue is a small FIFO with drop-oldest overflow. One consumer
@@ -347,9 +322,7 @@ func (a *StatsApp) shipParts(ctx, wait context.Context, j *shipJob) error {
 		end := time.Now().Add(budget)
 		mayStart = func(at time.Time) bool { return at.Before(end) }
 	}
-	defer j.account()
 	for len(j.parts) > 0 {
-		j.account()
 		p := j.parts[0]
 		err := a.shipWithRetryWait(ctx, wait, p.body, &j.retries, mayStart)
 		if isTooLarge(err) && p.rows > 1 && p.split && j.halvings < maxHalvings {

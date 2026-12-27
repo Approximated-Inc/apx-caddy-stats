@@ -275,8 +275,9 @@ func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
 
 // fitsAlone reports whether rows g, alone in a part, fit both limits: it
 // compresses them as that part would, into a counter, stopping once either
-// limit is passed. A part's gzip stream is the same for the same bytes
-// however they are written, so the count is the part's exact size.
+// limit is passed. It writes row by row, as the part does: gzip output can
+// depend on the sizes of the writes, and the same writes give the part's
+// exact size.
 func (w *partWriter) fitsAlone(ps uint32, rows []requestEventRow, g []int32) (bool, error) {
 	var c countWriter
 	if w.measure == nil {
@@ -505,7 +506,6 @@ func (j *shipJob) lose(reason domainHealthDropReason) int {
 		j.settle(p, false, reason)
 	}
 	j.parts, j.rows = nil, 0
-	j.account()
 	return rows
 }
 

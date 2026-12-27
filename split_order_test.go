@@ -1,6 +1,7 @@
 package apxstats
 
 import (
+	"io"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -217,7 +218,7 @@ func noWorseRun(t *testing.T, seed int64) (st noWorseStats) {
 
 	parts, _, health, ok := a.drainAndEncodeParts(false)
 	require.True(t, ok)
-	j := a.newAppShipJob(parts, rng.Intn(3), health)
+	j := newShipJob(parts, rng.Intn(3), health)
 	total := j.rows
 	// A stop at a random moment: the tick's wait ends, the parts left ship
 	// under the shutdown budget, as shipLoop does.
@@ -429,6 +430,22 @@ func TestRetryNeverSleepsPastTheTime(t *testing.T) {
 	a.dropRows(j.lose(domainHealthDropDelivery), "", err)
 }
 
+// A retry whose backoff ends past the flush's time does not start, even
+// when the time looked enough before the backoff.
+func TestNoRetryStartsWhenItsBackoffEndsPastTheTime(t *testing.T) {
+	f := newLimitIngest(t, appMaxBody, appMaxRaw)
+	f.status = func(int, *http.Request) int { return 503 }
+	a := floodApp(t, f.srv.URL)
+	checks := 0
+	mayStart := func(time.Time) bool { checks++; return checks < 3 } // the third: after the backoff
+	retries := 2
+	err := a.shipWithRetryWait(context.Background(), context.Background(), gzipRows(t, "a"), &retries, mayStart)
+	require.ErrorIs(t, err, errFlushBudget)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Equal(t, 1, f.posts, "no POST after the backoff")
+}
+
 // The flush's time covers every retry the flush may use, not one client
 // timeout: parts keep shipping past one timeout while that time lasts.
 func TestFlushTimeCoversEveryRetry(t *testing.T) {
@@ -527,7 +544,7 @@ func TestFinalFlushShipsBeforePartsPutBack(t *testing.T) {
 	require.NoError(t, a.Start())
 	parts, _, health, ok := a.drainAndEncodeParts(false)
 	require.True(t, ok)
-	a.enqueueShip(a.newAppShipJob(parts, a.cfg.maxRetries, health))
+	a.enqueueShip(newShipJob(parts, a.cfg.maxRetries, health))
 	<-entered
 	a.Record(Key{VhostID: 9_999, Status: 200, Method: "GET"}, CounterDelta{BytesIn: 1})
 	stopWithin(t, a, 10*time.Second)
@@ -640,10 +657,12 @@ func TestFinalFlushOvertakesAFlushWaitingForIt(t *testing.T) {
 func TestDetectionsShipAfterChallengeRows(t *testing.T) {
 	smallParts(t, 2<<10)
 	f := newLimitIngest(t, appMaxBody, appMaxRaw)
+	f.keep = true
 	a := floodApp(t, f.srv.URL)
 	a.cfg.fingerprintMaxKeys, a.cfg.fingerprintIpMaxKeys = 1_000, 1_000
 	a.fpMap, a.fpIpMap = map[fingerprintKey]*fingerprintCounter{}, map[fingerprintIpKey]*fingerprintCounter{}
 	a.cfg.l4SniMaxKeys = 1_000
+	a.hashSalt = "test-salt"
 	rng := rand.New(rand.NewSource(16))
 	for i := range 30 {
 		ip := fmt.Sprintf("10.1.0.%d", i)
@@ -652,6 +671,8 @@ func TestDetectionsShipAfterChallengeRows(t *testing.T) {
 		a.RecordFingerprint(fmt.Sprintf("%032x", i), fmt.Sprintf("t13d1516h2_%012x_%012x", i, i), ip)
 		a.RecordL4Ip(ip, "example.test")
 		a.Record(Key{VhostID: uint32(i + 1), Status: 200, Method: "GET"}, CounterDelta{BytesIn: 1})
+		a.RecordUnique(uint32(floodTsMs/60_000), uint32(i+1), uint64(i))
+		a.RecordEdgeVerifyAttempt(edgeVerifyAttemptKey{vhost: "v", pathBucket: fmt.Sprintf("/p%d", i), outcome: "passed"})
 		for k := range 4 {
 			r := floodRow(4*i+k+1, 120, rng, "ua")
 			r.ClientIP = ip
@@ -672,15 +693,33 @@ func TestDetectionsShipAfterChallengeRows(t *testing.T) {
 		}
 	}
 	require.Greater(t, events, 1, "precondition: events fill more than one part")
-	for _, k := range []string{"counter", "coraza_detection", "l4_fingerprint", "l4_fingerprint_ip", "l4_ip_sni"} {
+	for _, k := range []string{"counter", "uniques", "edge_verify_attempt", "coraza_detection", "l4_fingerprint", "l4_fingerprint_ip", "l4_ip_sni"} {
 		require.True(t, kinds[k], "precondition: a %s row", k)
 	}
 	requireShipOrder(t, bodies)
+	// Row by row: challenges, counters, uniques, edge verify, events, then
+	// detections, fingerprints and layer 4.
+	stage := map[string]int{"challenge_attempt": 1, "counter": 2, "uniques": 3, "edge_verify_attempt": 4, "request_event": 5,
+		"coraza_detection": 6, "l4_fingerprint": 7, "l4_fingerprint_ip": 7, "l4_ip_sni": 8}
+	last, lastType := 0, ""
+	for _, raw := range f.raws() {
+		for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+			var r struct {
+				Type string `json:"_type"`
+			}
+			require.NoError(t, json.Unmarshal(line, &r))
+			if st := stage[r.Type]; st > 0 {
+				require.GreaterOrEqual(t, st, last, "%s after %s", r.Type, lastType)
+				last, lastType = st, r.Type
+			}
+		}
+	}
 }
 
 // A split flush writes solved passes, then the other answers, then the
-// pages shown, so a lost part never leaves a page without the answer that
-// erases it, or a failure without the pass.
+// markers that answers are missing, then the pages shown, so a lost part
+// never leaves a page without the answer that erases it or the marker, or a
+// failure without the pass.
 func TestChallengeAnswersShipBeforePages(t *testing.T) {
 	smallParts(t, 2<<10)
 	a := floodApp(t, "http://not-used.invalid")
@@ -689,6 +728,9 @@ func TestChallengeAnswersShipBeforePages(t *testing.T) {
 		for _, o := range outcomes {
 			a.RecordChallengeAttempt(challengeAttemptKey{vhost: "v", ip: fmt.Sprintf("10.2.0.%d", i), outcome: o, source: "automatic"})
 		}
+	}
+	for m := range 30 {
+		addChallengeLoss(a.ProxyServerIDValue, uint32(29_000_000+m), 1)
 	}
 	parts, _, health, ok := a.drainAndEncodeParts(false)
 	require.True(t, ok)
@@ -699,7 +741,7 @@ func TestChallengeAnswersShipBeforePages(t *testing.T) {
 		case strings.HasPrefix(outcome, "passed"):
 			return 0
 		case isChallengePageOutcome(outcome, source):
-			return 2
+			return 3
 		}
 		return 1
 	}
@@ -712,59 +754,122 @@ func TestChallengeAnswersShipBeforePages(t *testing.T) {
 				Source  string `json:"source"`
 			}
 			require.NoError(t, json.Unmarshal(line, &r))
-			if r.Type != "challenge_attempt" {
+			c := class(r.Outcome, r.Source)
+			switch r.Type {
+			case "challenge_loss":
+				c = 2
+			case "challenge_attempt":
+			default:
 				continue
 			}
-			c := class(r.Outcome, r.Source)
 			require.GreaterOrEqual(t, c, phase, "%s after a later kind of challenge row", r.Outcome)
 			phase = c
 			seen[c]++
 		}
 	}
-	require.Equal(t, map[int]int{0: 160, 1: 120, 2: 120}, seen)
+	require.Equal(t, map[int]int{0: 160, 1: 120, 2: 30, 3: 120}, seen)
 }
 
 // An IP too large to share a part but within both limits alone, up to the
-// exact gzip limit, ships whole in a part of its own.
+// exact gzip or inflated limit, ships whole in a part of its own, and the
+// next IP is cut from it as usual.
 func TestIPThatFitsAloneByTheRealLimitIsWhole(t *testing.T) {
 	rng := rand.New(rand.NewSource(17))
 	var rows []requestEventRow
-	for i := range 1_050 {
-		r := floodRow(i+1, 2_000, rng, randomText(rng, []int{600, 1500}[min(i/50, 1)]))
-		r.ClientIP = []string{"10.0.0.1", "10.0.0.2"}[min(i/50, 1)]
+	for i := range 1_100 {
+		k := min(i/50, 1) + i/1_050
+		r := floodRow(i+1, 2_000, rng, randomText(rng, []int{600, 1500, 600}[k]))
+		r.ClientIP = []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"}[k]
 		rows = append(rows, r)
 	}
-	// The second IP's exact gzip size alone, as its part writes it.
-	var alone bytes.Buffer
+	// The second IP's exact sizes alone, as its part writes it.
+	var alone, raw bytes.Buffer
 	zw := gzip.NewWriter(&alone)
-	for _, r := range rows[50:] {
-		require.NoError(t, encodeRequestEventRow(zw, 42, r))
+	for _, r := range rows[50:1_050] {
+		require.NoError(t, encodeRequestEventRow(io.MultiWriter(zw, &raw), 42, r))
 	}
 	require.NoError(t, zw.Close())
 	require.Greater(t, alone.Len(), gzipSlack, "precondition: within the 1 MiB reserve of the limit")
-	lim := batchLimits{raw: 64 << 20, gz: alone.Len()}
-	byIP := eventsByIP(t, splitBodies(t, lim, rows))
-	require.Len(t, byIP["10.0.0.1"], 1)
-	require.Len(t, byIP["10.0.0.2"], 1, "it fits one part exactly")
-	lim.gz--
-	require.Greater(t, len(eventsByIP(t, splitBodies(t, lim, rows))["10.0.0.2"]), 1, "one byte less and it is cut")
+	for _, c := range []struct {
+		name string
+		lim  batchLimits
+		less func(*batchLimits)
+	}{
+		{"gzip", batchLimits{raw: 64 << 20, gz: alone.Len()}, func(l *batchLimits) { l.gz-- }},
+		{"both", batchLimits{raw: raw.Len(), gz: alone.Len()}, func(l *batchLimits) { l.raw-- }},
+	} {
+		byIP := eventsByIP(t, splitBodies(t, c.lim, rows))
+		require.Len(t, byIP["10.0.0.1"], 1, c.name)
+		require.Len(t, byIP["10.0.0.2"], 1, "%s: it fits one part exactly", c.name)
+		require.Len(t, byIP["10.0.0.3"], 1, c.name)
+		for part := range byIP["10.0.0.3"] {
+			require.NotContains(t, byIP["10.0.0.2"], part, "%s: the next IP starts a part of its own", c.name)
+		}
+		c.less(&c.lim)
+		require.Greater(t, len(eventsByIP(t, splitBodies(t, c.lim, rows))["10.0.0.2"]), 1, "%s: one byte less and it is cut", c.name)
+	}
 }
 
-// Bodies waiting to ship count against the governor's share budget, so new
-// rows overflow sooner, but never toward the pressure that picks which rows
-// are sampled: sampling stays as on main.
-func TestWaitingBodiesNeverRaiseSamplingPressure(t *testing.T) {
-	g := newMemGovernor(1<<30, func() (uint64, bool) { return 0, true }, nil)
-	budget := int(g.shareBudget)
-	require.True(t, g.tryReserve(budget/2))
-	p := g.pressure()
-	g.charge(budget / 4)
-	require.Equal(t, p, g.pressure())
-	require.Equal(t, pressureSampleFloor(p), pressureSampleFloor(g.pressure()))
-	require.False(t, g.tryReserve(budget-budget/2-budget/4+1), "held bodies count for the hard limit")
-	require.True(t, g.tryReserve(budget-budget/2-budget/4))
-	g.charge(-budget / 4)
-	require.Zero(t, g.heldBytes.Load())
+// Bodies waiting to ship are not charged to the buffers, as on main: three
+// flushes held by a slow ingest leave the next window, and an IP's share
+// of errors in it, as they would be with nothing waiting.
+func TestWaitingFlushesLeaveTheNextWindowAsOnMain(t *testing.T) {
+	f := newLimitIngest(t, appMaxBody, appMaxRaw)
+	gate := make(chan struct{})
+	f.status = func(int, *http.Request) int { <-gate; return 0 }
+	a := floodApp(t, f.srv.URL)
+	g := newMemGovernor(40<<20, func() (uint64, bool) { return 0, true }, nil)
+	a.memGov, a.requestEvents.gov = g, g
+	a.cfg.flushInterval = time.Hour
+	require.NoError(t, a.Start())
+	defer finishShipper(t, a)
+	rng := rand.New(rand.NewSource(5))
+	ua := make([]byte, 1000)
+	row := func(k, i int, ip string, status uint16) requestEventRow {
+		for j := range ua {
+			ua[j] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_"[rng.Intn(64)]
+		}
+		r := floodRow(i, 6000, rng, string(ua))
+		r.ClientIP, r.Status = ip, status
+		if ip == "" {
+			r.ClientIP = fmt.Sprintf("10.%d.%d.%d", k, i/250%250, i%250)
+		}
+		return r
+	}
+	for k := 0; k < 3; k++ {
+		for i := 0; i < 6000; i++ {
+			a.RecordRequestEvent(row(k, i, "", 200))
+		}
+		a.enqueueFlush()
+	}
+	const visitor = "198.51.100.9"
+	for i := 0; i < 6000; i++ {
+		a.RecordRequestEvent(row(3, i, "", 200))
+		if i < 3600 && i%60 == 0 {
+			a.RecordRequestEvent(row(3, i, visitor, 404))
+		}
+		if i >= 4800 && i%20 == 0 {
+			a.RecordRequestEvent(row(3, i, visitor, 200))
+		}
+	}
+	r := a.requestEvents
+	r.mu.Lock()
+	rows, overflow, pressure := r.rows, r.overflow, g.pressure()
+	r.mu.Unlock()
+	close(gate)
+	stopWithin(t, a, 30*time.Second)
+	require.Less(t, pressure, pressureSampleStart, "precondition: no sampling in this window")
+	require.Zero(t, overflow)
+	fail, ok := 0, 0
+	for _, x := range rows {
+		require.Equal(t, uint16(1), x.SampleRate)
+		if x.ClientIP == visitor && x.Status == 404 {
+			fail++
+		} else if x.ClientIP == visitor {
+			ok++
+		}
+	}
+	require.Equal(t, [2]int{60, 60}, [2]int{fail, ok})
 }
 
 // A flush's time is every attempt to the client timeout and the backoffs

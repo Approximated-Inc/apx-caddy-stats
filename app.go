@@ -766,7 +766,7 @@ func (a *StatsApp) deliverRetiredHTTP() {
 		if !ok {
 			continue
 		}
-		j := a.newAppShipJob(parts, a.cfg.maxRetries, health)
+		j := newShipJob(parts, a.cfg.maxRetries, health)
 		j.shutdown = true // retired: labels its failures like a shutdown ship
 		if !acquireRetiredSlot() {
 			a.dropRows(j.lose(domainHealthDropDelivery), "busy", nil)
@@ -1598,9 +1598,7 @@ func (a *StatsApp) flushLoop() {
 	for {
 		select {
 		case <-t.C:
-			if parts, _, health, ok := a.drainAndEncodeParts(false); ok {
-				a.enqueueShip(a.newAppShipJob(parts, a.cfg.maxRetries, health))
-			}
+			a.enqueueFlush()
 		case <-a.stopCh:
 			a.tickCancel()
 			// Shutdown flush gets a wider retry budget than a steady-
@@ -1619,7 +1617,7 @@ func (a *StatsApp) flushLoop() {
 			}
 			parts, _, health, ok := a.drainAndEncodeParts(false)
 			if ok {
-				j := a.newAppShipJob(parts, a.cfg.shutdownMaxRetries, health)
+				j := newShipJob(parts, a.cfg.shutdownMaxRetries, health)
 				j.shutdown, j.final = true, true
 				a.enqueueShip(j)
 			}
@@ -1650,6 +1648,13 @@ func (a *StatsApp) flushOnce(maxRetries int) {
 	a.flushBatch(maxRetries, false)
 }
 
+// enqueueFlush drains and encodes one window and queues it to ship.
+func (a *StatsApp) enqueueFlush() {
+	if parts, _, health, ok := a.drainAndEncodeParts(false); ok {
+		a.enqueueShip(newShipJob(parts, a.cfg.maxRetries, health))
+	}
+}
+
 // flushBatch is the synchronous drain + encode + ship, used by tests and
 // anything that must see the POST complete before returning.
 func (a *StatsApp) flushBatch(maxRetries int, httpOnly bool) {
@@ -1657,7 +1662,7 @@ func (a *StatsApp) flushBatch(maxRetries int, httpOnly bool) {
 	if !ok {
 		return
 	}
-	j := a.newAppShipJob(parts, maxRetries, health)
+	j := newShipJob(parts, maxRetries, health)
 	if err := a.shipParts(context.Background(), context.Background(), j); err != nil {
 		a.dropRows(j.lose(domainHealthDropDelivery), "", err)
 	}
@@ -2102,26 +2107,34 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 			}
 			return nil
 		}
-		passed := func(k challengeAttemptKey) bool { return strings.HasPrefix(k.outcome, "passed") }
-		page := func(k challengeAttemptKey) bool { return isChallengePageOutcome(k.outcome, k.source) }
-		if split {
-			for _, keep := range []func(challengeAttemptKey) bool{
-				passed,
-				func(k challengeAttemptKey) bool { return !passed(k) && !page(k) },
-				page,
-			} {
-				if err := write(keep); err != nil {
+		losses := func() error {
+			for _, e := range parts.challengeLoss {
+				if err := encodeChallengeLossRow(gz, e); err != nil {
 					return err
 				}
+				gz.cur.losses = append(gz.cur.losses, e)
 			}
-		} else if err := write(func(challengeAttemptKey) bool { return true }); err != nil {
-			return err
+			return nil
 		}
-		for _, e := range parts.challengeLoss {
-			if err := encodeChallengeLossRow(gz, e); err != nil {
+		if !split {
+			if err := write(func(challengeAttemptKey) bool { return true }); err != nil {
 				return err
 			}
-			gz.cur.losses = append(gz.cur.losses, e)
+			return losses()
+		}
+		// Passes, other answers, the markers that answers are missing, then
+		// pages: a prefix of the flush never has pages without either.
+		passed := func(k challengeAttemptKey) bool { return strings.HasPrefix(k.outcome, "passed") }
+		page := func(k challengeAttemptKey) bool { return isChallengePageOutcome(k.outcome, k.source) }
+		for _, step := range []func() error{
+			func() error { return write(passed) },
+			func() error { return write(func(k challengeAttemptKey) bool { return !passed(k) && !page(k) }) },
+			losses,
+			func() error { return write(page) },
+		} {
+			if err := step(); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
