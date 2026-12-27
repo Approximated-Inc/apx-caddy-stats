@@ -4,83 +4,82 @@ import (
 	"math"
 	"math/rand/v2"
 	"sync"
-	"time"
 )
 
 // requestEventRecorder accumulates raw request_event rows into a flat append
-// buffer per window, with a per-window sample-under-load guard plus a hard
-// cap. In mode_v2 every disposition flows through record (no served-only
-// filter at the handler); the recorder splits served vs. non-served
-// internally (recordV2Locked) and samples each independently. The legacy
-// (non-v2) recorder still expects a served-only stream filtered upstream.
+// buffer per flush window. In mode_v2 every disposition flows through record
+// (no served-only filter at the handler). The legacy (non-v2) recorder still
+// expects a served-only stream filtered upstream.
 //
-// Sample-under-load (deterministic): seen counts emits considered this
-// window. While seen < threshold (or threshold<=0) every row is kept with
-// SampleRate=1. Once seen >= threshold the recorder samples: the current
-// factor n := seen/threshold + 1, and the row is kept only when
-// seen % n == 0, stamped SampleRate=n. The factor grows as the window
-// fills, so a busier window samples harder.
+// Sample-under-load (deterministic): seen counts the emits considered this
+// window. Once seen >= threshold a row is kept only when seen % n == 0, with
+// n := seen/threshold + 1, and stamped SampleRate=n.
 //
-// Cap: once len(rows) reaches maxRows, kept rows are dropped and counted
-// in overflow. drain swaps out the rows and resets seen + overflow for the
-// next window. A refusal can leave a visitor's early rows without the later
-// ones, so drain marks each row of a window with overflow (refusedWindow).
-// At the row cap every later row is refused. Near a memory limit a later row
-// can still fit, and a window's first row is always kept, or a window that
-// refused everything could not say so. Sampling is no refusal: a sampled row
-// carries its weight.
+// Thinning: when the buffer can't take another row, the whole window is
+// thinned rather than its end refused, or a visitor's early errors would
+// arrive without the later successes. A random half of the buffered rows is
+// dropped, the rest doubles its SampleRate, and from then on a new row is kept
+// with chance 1/every and weighs that much. It repeats when the buffer fills
+// again, so what a window ships is an even sample of it. Random and not every
+// second row, which would keep all errors of a client that alternates.
+//
+// The halving runs along with the requests, thinStep rows for each, as they
+// wait on mu.
 type requestEventRecorder struct {
 	mu        sync.Mutex
 	rows      []requestEventRow
-	maxRows   int    // cap; drop + overflow past it
+	maxRows   int    // rows held before the window is thinned
 	threshold int    // sample-under-load: emits/window above this -> sample
 	seen      int    // emits considered this window
-	overflow  uint64 // kept rows dropped at cap this window
-	// lost counts this window's requests from its first refused row on that
-	// have no row: refused, or skipped by sampling (their sampled row may
-	// have been refused). lostOK is the part that could be a success of the
-	// origin (couldBeSuccess).
-	lost, lostOK uint64
-	startMs      int64        // this window's start
-	nowMs        func() int64 // wall clock, a seam for tests
+	overflow  uint64 // rows refused, only once every is at maxEvery
 
-	// gov, when set, byte-bounds the buffer: every kept row reserves its
-	// approximate size via tryReserve (reject -> drop + overflow) and the
-	// governor's pressure raises the minimum sample factor. nil =
-	// ungoverned (tests).
+	// every is the thinning rate of the window. While thinning is true a
+	// halving is under way: rows[w:r] are free and rows[r:] not yet thinned.
+	every    int
+	thinning bool
+	w, r     int
+
+	// gov, when set, byte-bounds the buffer (fits). nil = ungoverned (tests).
 	gov           *memGovernor
-	reservedBytes int // governor bytes reserved this window; released at drain
+	reservedBytes int // governor bytes held; released at drain
+	peakBytes     int // the most reservedBytes was this window
 
-	// mode_v2: served rows bypass the seen-threshold sampler entirely
-	// (unsampled) while non-served (blocked/rate-limited/challenge) rows use
-	// blockedThreshold with their own seenBlocked window counter. The
-	// governor's pressure floor + the row cap still apply to both.
+	// mode_v2: served rows bypass the seen-threshold sampler entirely while
+	// non-served (blocked/rate-limited/challenge) rows use blockedThreshold
+	// with their own seenBlocked window counter. Thinning applies to both.
 	modeV2           bool
 	blockedThreshold int
 	seenBlocked      int
 }
 
-// newRequestEventRecorder builds a recorder capped at maxRows rows/window
-// that begins sampling once threshold emits have been seen in a window.
-// A threshold <= 0 disables load-based sampling (every row kept,
-// SampleRate=1) — but a non-nil gov can still force sampling and drops
-// under memory pressure.
+const (
+	// thinStep is how many buffered rows one request halves: enough to free
+	// far more than the request adds, under a microsecond of work.
+	thinStep = 64
+	// maxEvery is the last thinning rate SampleRate (16 bits) can hold.
+	maxEvery = 1 << 15
+
+	// bufferFloorFraction of the machine's memory is the buffer's own (4 MB of
+	// 256 MB), whatever else is short: thinning a nearly empty buffer frees
+	// nothing.
+	bufferFloorFraction = 1.0 / 64
+	// growthPressureLimit is the governor pressure past which the buffer stops
+	// growing. The rest stays free for the other governed buffers.
+	growthPressureLimit = 0.85
+)
+
+// newRequestEventRecorder builds a recorder holding at most maxRows rows that
+// begins sampling once threshold emits have been seen in a window. A threshold
+// <= 0 disables load-based sampling, but a full buffer is still thinned.
 func newRequestEventRecorder(maxRows, threshold int, gov *memGovernor) *requestEventRecorder {
-	return (&requestEventRecorder{maxRows: maxRows, threshold: threshold, gov: gov}).started()
+	return &requestEventRecorder{maxRows: maxRows, threshold: threshold, gov: gov, every: 1}
 }
 
-// newRequestEventRecorderV2 builds a mode_v2 recorder: served rows are kept
-// unsampled (governor + cap still bound memory), non-served rows sample
-// once seenBlocked passes blockedThreshold in a window. A blockedThreshold
-// <= 0 disables load-based sampling for non-served rows too.
+// newRequestEventRecorderV2 builds a mode_v2 recorder: served rows are sampled
+// by thinning alone, non-served rows also once seenBlocked passes
+// blockedThreshold in a window (<= 0 disables that).
 func newRequestEventRecorderV2(maxRows, blockedThreshold int, gov *memGovernor) *requestEventRecorder {
-	return (&requestEventRecorder{maxRows: maxRows, blockedThreshold: blockedThreshold, gov: gov, modeV2: true}).started()
-}
-
-func (r *requestEventRecorder) started() *requestEventRecorder {
-	r.nowMs = func() int64 { return time.Now().UnixMilli() }
-	r.startMs = r.nowMs()
-	return r
+	return &requestEventRecorder{maxRows: maxRows, blockedThreshold: blockedThreshold, gov: gov, modeV2: true, every: 1}
 }
 
 // requestEventRowFixedBytes over-approximates the in-memory fixed cost of
@@ -101,99 +100,39 @@ func requestEventRowBytes(row *requestEventRow) int {
 		len(row.MachineID) + len(row.Disposition) + len(row.Host) + len(row.RequestID) + len(row.UpstreamFailureReason)
 }
 
-// record is called once per request the handler decides to log. The caller
-// builds row WITHOUT SampleRate; record computes the sample decision (in
-// mode_v2, recordV2Locked splits served vs. non-served internally — no
-// served-only filter is applied by the caller), stamps SampleRate on kept
-// rows, and appends (or counts overflow at the row cap / governor byte
-// budget).
-//
-// The sample factor is the MAX of the seen-based load factor and the
-// governor's pressure-driven floor: as memory pressure rises past
-// pressureSampleStart the recorder sheds rows progressively (a fair
-// downsample Phoenix can upscale via SampleRate) rather than running
-// into the hard tryReserve cliff. request_events is already a sampled
-// substrate that detection never trusts for auto-blocks, so dropping
-// long-tail rows under pressure is acceptable.
+// record considers one row for the current window.
 func (r *requestEventRecorder) record(row requestEventRow) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.thinning {
+		r.thinLocked()
+	}
 
+	seen, threshold := &r.seen, r.threshold
 	if r.modeV2 {
-		r.recordV2Locked(row)
+		threshold = 0
+		if row.Disposition != dispServed {
+			seen, threshold = &r.seenBlocked, r.blockedThreshold
+		}
+	}
+	factor := 1
+	if threshold > 0 && *seen >= threshold {
+		factor = *seen/threshold + 1
+	}
+	keep, rate := sampleDecision(*seen, factor)
+	*seen++
+	if !keep {
 		return
 	}
-
-	// Legacy: single seen-threshold sampler over every (served-only) row.
-	factor := 1
-	if r.threshold > 0 && r.seen >= r.threshold {
-		factor = r.seen/r.threshold + 1
-	}
-	if r.gov != nil {
-		if pf := pressureSampleFloor(r.gov.pressure()); pf > factor {
-			factor = pf
+	// The row already stands for factor rows: factor/every is what is left of
+	// a chance of 1/every.
+	if r.every > factor && !row.TestRequest {
+		if rand.IntN(r.every) >= factor {
+			return
 		}
+		rate = uint16(r.every)
 	}
-	keep, rate := sampleDecision(r.seen, factor)
-	r.seen++
-	r.keepOrSkipLocked(&row, keep, rate)
-}
-
-// recordV2Locked applies disposition-aware sampling. Caller holds r.mu.
-func (r *requestEventRecorder) recordV2Locked(row requestEventRow) {
-	if row.Disposition == dispServed {
-		// Served: UNSAMPLED by threshold. Only the governor's pressure floor
-		// can force sampling under memory pressure; the row cap still binds.
-		factor := 1
-		if r.gov != nil {
-			if pf := pressureSampleFloor(r.gov.pressure()); pf > factor {
-				factor = pf
-			}
-		}
-		keep, rate := sampleDecision(r.seen, factor)
-		r.seen++
-		r.keepOrSkipLocked(&row, keep, rate)
-		return
-	}
-
-	// Non-served (blocked / rate-limited / challenge): own threshold + own
-	// window counter, with the governor floor as a lower bound.
-	factor := 1
-	if r.blockedThreshold > 0 && r.seenBlocked >= r.blockedThreshold {
-		factor = r.seenBlocked/r.blockedThreshold + 1
-	}
-	if r.gov != nil {
-		if pf := pressureSampleFloor(r.gov.pressure()); pf > factor {
-			factor = pf
-		}
-	}
-	keep, rate := sampleDecision(r.seenBlocked, factor)
-	r.seenBlocked++
-	r.keepOrSkipLocked(&row, keep, rate)
-}
-
-func (r *requestEventRecorder) keepOrSkipLocked(row *requestEventRow, keep bool, rate uint16) {
-	if keep {
-		r.appendLocked(row, rate)
-	} else if r.overflow > 0 {
-		r.loseLocked(row)
-	}
-}
-
-func (r *requestEventRecorder) loseLocked(row *requestEventRow) {
-	r.lost++
-	if couldBeSuccess(row) {
-		r.lostOK++
-	}
-}
-
-// couldBeSuccess is the app's error share turned round: a row that share
-// counts (its origin rows: not exempt, not behind a front proxy, served or
-// passed on an earlier challenge) and that is no 4xx. A challenge page is a
-// 200 that says nothing about the visitor.
-func couldBeSuccess(row *requestEventRow) bool {
-	return (row.Status < 400 || row.Status > 499) && !row.DefenseExempt && row.FrontProxy == "" &&
-		(row.Disposition == dispServed || row.Disposition == dispChallengePassedPrior)
+	r.appendLocked(row, rate)
 }
 
 // sampleDecision applies the deterministic 1-in-factor keep rule for the
@@ -203,68 +142,135 @@ func sampleDecision(seen, factor int) (keep bool, rate uint16) {
 		return true, 1
 	}
 	if seen%factor == 0 {
-		return true, uint16(factor)
+		return true, uint16(min(factor, math.MaxUint16))
 	}
 	return false, 0
 }
 
-// appendLocked stamps SampleRate and appends row, honoring the row cap and
-// the governor byte budget. Caller holds r.mu.
-func (r *requestEventRecorder) appendLocked(row *requestEventRow, rate uint16) {
-	if len(r.rows) >= r.maxRows {
-		r.overflow++
-		r.loseLocked(row)
-		return
-	}
-	if r.gov != nil {
-		n := requestEventRowBytes(row)
-		if r.gov.tryReserve(n) {
-			r.reservedBytes += n
-		} else if len(r.rows) > 0 {
+// appendLocked stamps SampleRate and buffers the row. When it doesn't fit, a
+// halving starts, which this row is part of. While one runs a row is taken
+// without asking: each step frees about 32 for the one added. Caller holds
+// r.mu.
+func (r *requestEventRecorder) appendLocked(row requestEventRow, rate uint16) {
+	n := requestEventRowBytes(&row)
+	if !r.thinning && !r.fits(n) {
+		if r.every >= maxEvery {
 			r.overflow++
-			r.loseLocked(row)
 			return
-		} // else the window's first row: kept, unreserved
-	}
-	row.SampleRate = rate
-	r.rows = append(r.rows, *row)
-}
-
-// drain swaps out the accumulated rows, releases this window's governor
-// reservation, and resets the window's counters, returning the rows plus this
-// window's overflow. With overflow it marks every row, outside the lock.
-func (r *requestEventRecorder) drain() ([]requestEventRow, uint64) {
-	rows, overflow, win := r.take()
-	if overflow > 0 {
-		win.ID = rand.Uint64()
-		for i := range rows {
-			rows[i].Window = &win
+		}
+		r.every *= 2
+		r.thinning, r.w, r.r = true, 0, 0
+		r.thinLocked()
+		if !row.TestRequest {
+			if rand.Uint32()&1 == 0 {
+				return
+			}
+			rate = doubled(rate)
 		}
 	}
-	return rows, overflow
+	if r.gov != nil {
+		r.gov.bufferBytes.Add(int64(n))
+		r.reservedBytes += n
+		r.peakBytes = max(r.peakBytes, r.reservedBytes)
+	}
+	row.SampleRate = rate
+	if r.thinning && r.w < r.r {
+		r.rows[r.w] = row
+		r.w++
+		return
+	}
+	r.rows = append(r.rows, row)
 }
 
-func clampUint32(n uint64) uint32 { return uint32(min(n, math.MaxUint32)) }
-
-func (r *requestEventRecorder) take() (rows []requestEventRow, overflow uint64, win refusedWindow) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	rows, overflow = r.rows, r.overflow
-	win = refusedWindow{
-		StartMs: r.startMs,
-		EndMs:   max(r.nowMs(), r.startMs), // the wall clock can step back
-		Kept:    clampUint32(uint64(len(rows))),
-		Refused: clampUint32(r.lost), RefusedOK: clampUint32(r.lostOK),
+// fits reports whether the buffer may take n more bytes. Its floor always
+// may. Above it the governed buffers together stay under growthPressureLimit
+// of their share, and while the process is short of memory the buffer refills
+// only to the size it had: what a halving frees goes to the next rows.
+func (r *requestEventRecorder) fits(n int) bool {
+	if len(r.rows) >= r.maxRows {
+		return false
 	}
-	r.startMs = win.EndMs
+	g := r.gov
+	if g == nil {
+		return true
+	}
+	own := r.reservedBytes + n
+	if float64(own) <= bufferFloorFraction*float64(g.totalRAM) {
+		return true
+	}
+	if float64(g.bufferBytes.Load()+int64(n)) > growthPressureLimit*float64(g.shareBudget) {
+		return false
+	}
+	// pressure() reads low when the process was over its ceiling at the start.
+	return own <= r.peakBytes || (g.pressure() < growthPressureLimit && g.cachedRSS.Load() <= g.rssCeiling)
+}
+
+// thinLocked halves the next thinStep rows. Caller holds r.mu.
+func (r *requestEventRecorder) thinLocked() {
+	end := min(r.r+thinStep, len(r.rows))
+	w, freed := thinRows(r.rows, r.w, r.r, end)
+	r.w, r.r = w, end
+	if end == len(r.rows) {
+		r.rows = r.rows[:w]
+		r.thinning = false
+	}
+	if r.gov != nil {
+		r.gov.release(freed)
+		r.reservedBytes -= freed
+	}
+}
+
+// thinRows drops a random half of rows[from:end], moves the rest to rows[w:]
+// at twice its SampleRate, and returns the new w and the bytes freed. Dropped
+// rows are cleared, or their strings would stay in memory. The Abuse
+// Monitor's own test requests are kept as they are: they are few, nobody else
+// can send them, and it looks for each one.
+func thinRows(rows []requestEventRow, w, from, end int) (int, int) {
+	freed := 0
+	var coins uint64
+	for i := from; i < end; i++ {
+		if (i-from)%64 == 0 {
+			coins = rand.Uint64()
+		}
+		row, drop := &rows[i], coins&1 == 0
+		coins >>= 1
+		if !row.TestRequest {
+			if drop {
+				freed += requestEventRowBytes(row)
+				continue
+			}
+			row.SampleRate = doubled(row.SampleRate)
+		}
+		if w != i {
+			rows[w] = *row
+		}
+		w++
+	}
+	clear(rows[max(w, from):end])
+	return w, freed
+}
+
+// doubled is twice a sample rate, or the largest the wire field holds.
+func doubled(rate uint16) uint16 { return uint16(min(2*uint32(rate), math.MaxUint16)) }
+
+// drain swaps out the accumulated rows, releases this window's governor
+// reservation and resets the window, returning the rows plus this window's
+// overflow. A halving under way is finished outside the lock.
+func (r *requestEventRecorder) drain() ([]requestEventRow, uint64) {
+	r.mu.Lock()
+	rows, overflow, thinning, w, from := r.rows, r.overflow, r.thinning, r.w, r.r
 	if r.gov != nil && r.reservedBytes > 0 {
 		r.gov.release(r.reservedBytes)
 	}
-	r.reservedBytes = 0
+	r.reservedBytes, r.peakBytes = 0, 0
 	r.rows = nil
-	r.seen = 0
-	r.seenBlocked = 0
-	r.overflow, r.lost, r.lostOK = 0, 0, 0
-	return rows, overflow, win
+	r.seen, r.seenBlocked, r.overflow = 0, 0, 0
+	r.every, r.thinning = 1, false
+	r.mu.Unlock()
+
+	if thinning {
+		w, _ = thinRows(rows, w, from, len(rows))
+		rows = rows[:w]
+	}
+	return rows, overflow
 }

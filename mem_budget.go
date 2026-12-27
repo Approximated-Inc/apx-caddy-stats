@@ -39,35 +39,15 @@ const (
 	// One ~µs procfs read per second; the hot path only loads the cache.
 	rssRefreshInterval = time.Second
 	// rssRefreshPressureInterval replaces rssRefreshInterval while
-	// pressure() is past pressureSampleStart: near a limit, the ~1s cache
+	// pressure() is past pressureRefreshStart: near a limit, the ~1s cache
 	// lag is the window in which an extreme flood could cross the ceiling
 	// undetected, and the extra ~µs statm reads only happen then.
 	rssRefreshPressureInterval = 150 * time.Millisecond
 )
 
-// Pressure-driven sample floor: as governor pressure rises past
-// pressureSampleStart, the request_events recorder raises its MINIMUM
-// sample factor toward pressureSampleMaxFactor at pressure 1.0 —
-// shedding rows progressively (a fair downsample) instead of hitting
-// the hard tryReserve cliff.
-const (
-	pressureSampleStart     = 0.70
-	pressureSampleMaxFactor = 16
-)
-
-// pressureSampleFloor maps a 0..1 governor pressure to a minimum
-// sampling factor: 1 (no floor) at or below pressureSampleStart, rising
-// linearly to pressureSampleMaxFactor at pressure >= 1.0.
-func pressureSampleFloor(p float64) int {
-	if p <= pressureSampleStart {
-		return 1
-	}
-	span := (p - pressureSampleStart) / (1 - pressureSampleStart)
-	if span > 1 {
-		span = 1
-	}
-	return 1 + int(span*float64(pressureSampleMaxFactor-1)+0.5)
-}
+// pressureRefreshStart is the 0..1 governor pressure past which the RSS
+// reading refreshes faster.
+const pressureRefreshStart = 0.70
 
 // memGovernor enforces two limits over the governed buffers:
 //
@@ -152,7 +132,7 @@ func (g *memGovernor) refreshLoop(stop <-chan struct{}) {
 // normal ~1s cadence, tightened to rssRefreshPressureInterval while the
 // governor is under pressure.
 func (g *memGovernor) nextRefreshInterval() time.Duration {
-	if g.pressure() > pressureSampleStart {
+	if g.pressure() > pressureRefreshStart {
 		return rssRefreshPressureInterval
 	}
 	return rssRefreshInterval

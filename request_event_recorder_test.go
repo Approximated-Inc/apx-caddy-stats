@@ -44,28 +44,24 @@ func TestRequestEventRecorder_AboveThreshold_SamplesAndStamps(t *testing.T) {
 	require.True(t, sawSampled, "expected at least one sampled row with SampleRate>1")
 }
 
-func TestRequestEventRecorder_Cap_OverflowCounts(t *testing.T) {
-	r := newRequestEventRecorder(5, 0, nil) // threshold<=0 -> keep every row
-	for i := 0; i < 20; i++ {
+func TestRequestEventRecorder_DrainResetsWindow(t *testing.T) {
+	r := newRequestEventRecorder(100, 0, nil)
+	for i := 0; i < 1_000; i++ {
 		r.record(requestEventRow{VhostID: uint32(i)})
 	}
 	rows, overflow := r.drain()
-	require.Len(t, rows, 5)
-	require.Equal(t, uint64(15), overflow)
-}
-
-func TestRequestEventRecorder_DrainResetsWindow(t *testing.T) {
-	r := newRequestEventRecorder(5, 0, nil)
-	for i := 0; i < 20; i++ {
-		r.record(requestEventRow{VhostID: uint32(i)})
-	}
-	_, overflow := r.drain()
-	require.Equal(t, uint64(15), overflow)
+	require.NotEmpty(t, rows)
+	require.Greater(t, rows[0].SampleRate, uint16(1))
+	require.Zero(t, overflow)
 
 	// Second drain: window reset -> empty + no overflow.
-	rows, overflow := r.drain()
+	rows, overflow = r.drain()
 	require.Empty(t, rows)
 	require.Zero(t, overflow)
+	r.record(requestEventRow{})
+	rows, _ = r.drain()
+	require.Len(t, rows, 1)
+	require.Equal(t, uint16(1), rows[0].SampleRate, "a new window starts complete")
 
 	// Recording below threshold again yields SampleRate=1 (seen reset).
 	r2 := newRequestEventRecorder(1000, 10, nil)
@@ -80,46 +76,6 @@ func TestRequestEventRecorder_DrainResetsWindow(t *testing.T) {
 }
 
 // --- memory-governor integration ---
-
-func TestRequestEventRecorder_GovernorByteBudget_DropsAndCounts(t *testing.T) {
-	// Exhaust the share budget externally: every row the sampler keeps
-	// must fail tryReserve → dropped + counted in overflow, never appended.
-	g := newMemGovernor(1_000_000, stubRSS(0), nil)
-	require.True(t, g.tryReserve(int(g.shareBudget)))
-
-	r := newRequestEventRecorder(1_000, 0, g)
-	const n = 32
-	for i := 0; i < n; i++ {
-		r.record(requestEventRow{Path: "/p", UA: "ua"})
-	}
-	rows, overflow := r.drain()
-	require.Len(t, rows, 1, "no row but the window's first may buffer past the share budget")
-	require.Positive(t, overflow, "budget-rejected rows must count as overflow")
-	require.Equal(t, int64(g.shareBudget), g.bufferBytes.Load(),
-		"rejected rows must not leak reservations")
-}
-
-func TestRequestEventRecorder_PressureDrivenSampling(t *testing.T) {
-	// 90% of the share budget already reserved → pressure ≈ 0.9 → the
-	// recorder must shed rows by sampling even though its configured
-	// threshold (0) would never sample.
-	g := newMemGovernor(1<<30, stubRSS(0), nil)
-	require.True(t, g.tryReserve(int(float64(g.shareBudget)*0.9)))
-
-	r := newRequestEventRecorder(100_000, 0, g)
-	const n = 200
-	for i := 0; i < n; i++ {
-		r.record(requestEventRow{})
-	}
-	rows, overflow := r.drain()
-	require.Zero(t, overflow, "plenty of byte budget remains — no hard drops expected")
-	require.NotEmpty(t, rows)
-	require.Less(t, len(rows), n/2, "pressure must shed a meaningful share of rows")
-	for _, row := range rows {
-		require.Greater(t, row.SampleRate, uint16(1),
-			"pressure-sampled rows must stamp their factor so Phoenix can upscale")
-	}
-}
 
 func TestRequestEventRecorder_NoPressure_NoSampling(t *testing.T) {
 	// Low pressure: the governor must not perturb the existing semantics.

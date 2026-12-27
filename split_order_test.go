@@ -859,7 +859,7 @@ func TestWaitingFlushesLeaveTheNextWindowAsOnMain(t *testing.T) {
 	r.drain() // a small final flush
 	close(gate)
 	stopWithin(t, a, 30*time.Second)
-	require.Less(t, pressure, pressureSampleStart, "precondition: no sampling in this window")
+	require.Less(t, pressure, growthPressureLimit, "precondition: no thinning in this window")
 	require.Zero(t, overflow)
 	fail, ok := 0, 0
 	for _, x := range rows {

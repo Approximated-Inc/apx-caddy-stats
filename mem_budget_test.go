@@ -117,7 +117,7 @@ func TestMemGovernor_NextRefreshIntervalTightensUnderPressure(t *testing.T) {
 	g := newMemGovernor(1_000_000, stubRSS(0), nil) // share 400_000
 	require.Equal(t, rssRefreshInterval, g.nextRefreshInterval(), "no pressure → normal cadence")
 
-	// Share pressure past pressureSampleStart (0.70) tightens the cadence.
+	// Share pressure past pressureRefreshStart (0.70) tightens the cadence.
 	require.True(t, g.tryReserve(300_000)) // pressure 0.75
 	require.Equal(t, rssRefreshPressureInterval, g.nextRefreshInterval())
 	g.release(300_000)
@@ -132,21 +132,6 @@ func TestMemGovernor_NextRefreshIntervalTightensUnderPressure(t *testing.T) {
 	rss.Store(700_000) // (700K-100K)/(800K-100K) ≈ 0.86
 	g2.refreshRSS()
 	require.Equal(t, rssRefreshPressureInterval, g2.nextRefreshInterval())
-}
-
-func TestPressureSampleFloor(t *testing.T) {
-	require.Equal(t, 1, pressureSampleFloor(0))
-	require.Equal(t, 1, pressureSampleFloor(0.5))
-	require.Equal(t, 1, pressureSampleFloor(pressureSampleStart))
-	require.Equal(t, pressureSampleMaxFactor, pressureSampleFloor(1.0))
-	require.Equal(t, pressureSampleFloor(1.0), pressureSampleFloor(1.7),
-		"pressure past 1.0 clamps at the max factor")
-
-	// Strictly between start and 1.0: a floor > 1, monotonic.
-	mid := pressureSampleFloor(0.85)
-	require.Greater(t, mid, 1)
-	require.Less(t, mid, pressureSampleMaxFactor)
-	require.GreaterOrEqual(t, pressureSampleFloor(0.95), mid)
 }
 
 func TestClampTotalRAM(t *testing.T) {

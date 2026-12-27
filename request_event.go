@@ -34,10 +34,6 @@ type requestEventRow struct {
 	// TestRequest marks an Abuse Monitor test request whose tag verified
 	// (visitor_tag.go). Emitted only when true, so other rows keep their bytes.
 	TestRequest bool
-	// Window describes the flush window of a row whose recorder refused some
-	// of the window's requests. Shared by every row of the window, stamped at
-	// drain, nil and not emitted when nothing was refused.
-	Window *refusedWindow
 
 	// --- mode_v2 fields (emitted only when V2 is true) ---
 	// TsUnixMs is epoch milliseconds (kept alongside TsUnixSec/`ts` for
@@ -59,18 +55,6 @@ type requestEventRow struct {
 	V2                    bool
 }
 
-// refusedWindow is one flush window with refused request events (row cap,
-// memory share or memory ceiling). The app takes Refused as the most a
-// visitor of the window can be missing.
-type refusedWindow struct {
-	ID        uint64 // random: no other flush, recorder or process shares it
-	StartMs   int64  // the drain before (or the recorder's start)
-	EndMs     int64  // this drain
-	Kept      uint32 // rows of the window, so the app can tell how many arrived
-	Refused   uint32 // requests from the first refusal on that have no row
-	RefusedOK uint32 // those of Refused that could be a success of the origin
-}
-
 // encodeRequestEventRow writes one NDJSON line for a raw request_event row.
 // Format (field order is part of the Phoenix contract):
 //
@@ -80,10 +64,6 @@ type refusedWindow struct {
 // ts_ms, machine_id, machine_seq, disposition, host, request_id. This keeps the
 // legacy prefix byte-identical for non-v2 rows (old configs / old ingest).
 // Failed v2 rows additionally append upstream_failure_reason after request_id.
-//
-// Rows of a window with refused request events append the six window_*
-// fields last (refusedWindow), so the mark can't be lost while an event of
-// its window arrives.
 //
 // ts is second-precision RFC3339 (formatTsSec). String fields go through
 // writeString so arbitrary-byte values (path, ua) are JSON-escaped.
@@ -154,20 +134,6 @@ func encodeRequestEventRow(w io.Writer, ps uint32, row requestEventRow) error {
 	}
 	if row.TestRequest {
 		b.WriteString(`,"test_request":true`)
-	}
-	if win := row.Window; win != nil {
-		b.WriteByte(',')
-		writeUint64(&b, "window_id", win.ID)
-		b.WriteByte(',')
-		writeInt64(&b, "window_start_ms", win.StartMs)
-		b.WriteByte(',')
-		writeInt64(&b, "window_end_ms", win.EndMs)
-		b.WriteByte(',')
-		writeUint32(&b, "window_kept", win.Kept)
-		b.WriteByte(',')
-		writeUint32(&b, "window_refused", win.Refused)
-		b.WriteByte(',')
-		writeUint32(&b, "window_refused_ok", win.RefusedOK)
 	}
 	b.WriteString("}\n")
 	_, err := w.Write([]byte(b.String()))

@@ -233,45 +233,6 @@ wrapper: `[apx_stats, apx_admission, subroute]`. It reads
 - Observe mode counts `would_shed` and admits. The admit path allocates
   nothing (≈ 70 ns with the latency clock); a shed takes ≈ 130 ns.
 
-## Refused request events
-
-The request event buffer is bounded by a row cap, the machine's memory share and
-its memory ceiling. At the row cap every later request event of that flush window
-is refused. Near a memory limit most are, and one can still fit when memory frees
-up or the event is small. Either way a visitor's early errors can arrive without
-the successes after them. A window's first request event is always kept, also over
-a memory limit, so a window that refused events always has one to say so.
-
-Every request event of such a window carries six fields, the same on each:
-
-- `"window_id"`: a random 64-bit number, new for every flush, so no other window,
-  machine or restart shares it. Send it as is: it can be past 2^53.
-- `"window_start_ms"`, `"window_end_ms"`: when the window began and ended, from one
-  flush to the next, in milliseconds of the machine's clock.
-- `"window_kept"`: how many request events the window kept. Fewer in the table means
-  that a part was lost or is on its way.
-- `"window_refused"`: the requests from the first refusal on that have no event,
-  refused or skipped by sampling. It is the most any visitor can be missing, apart
-  from what sampling before the first refusal already stands for.
-- `"window_refused_ok"`: the part of `window_refused` that could be a success of the
-  origin: not answered with a 4xx, not a challenge page or a block, not exempt from
-  defenses and not behind a front proxy. An error flood that fills the buffer
-  refuses mostly errors and leaves it small.
-
-They are the last fields of the row and absent when nothing was refused. They are
-part of each event, so they can't be lost while an event of their window arrives,
-and they are the same in every part of a split flush. Sampling alone does not set
-them: a sampled row carries its weight in `sample_rate`.
-
-A flush lost whole sends no mark. A consumer must not judge a share (errors, tool
-user agents) without allowing for the missing requests. Counts such as WAF
-detections and distinct failing paths only get lower. An app that does not know
-the fields ignores them.
-
-The app can also discard request events itself, over its rows-per-minute limit, and
-still answer 204. The plugin can't see that, so only `window_kept` tells, and only
-if another part of the window was stored and the window had refused events.
-
 ## Request correlation
 
 With request events enabled in `mode_v2`, `request_id` contains Caddy's
