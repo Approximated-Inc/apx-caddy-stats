@@ -76,7 +76,7 @@ type visitorKey struct {
 
 type visitorTotal struct {
 	key       visitorKey
-	origin    uint32 // reached the origin: no exemption, no front proxy, served
+	origin    uint32 // served, by the origin or a local answer: no exemption, no front proxy
 	origin4xx uint32
 	seen      uint32 // not exempt, any disposition
 	tool      uint32 // of seen, those with a tool's user agent or none
