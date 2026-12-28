@@ -504,7 +504,8 @@ func TestTotalsNameTheirHours(t *testing.T) {
 		a, f := totalsApp(t)
 		setMaxVisitors(t, 10)
 		start := floodTsMs / hourMs * hourMs
-		a.RecordRequestEvent(servedAt(start + hours*hourMs)) // first, so that its row is kept
+		a.RecordRequestEvent(servedAt(start))
+		a.RecordRequestEvent(servedAt(start + hours*hourMs)) // early, so that its row is kept
 		lossyWindow(a, 500, start)
 		a.flushBatch(0, false)
 		left := map[int64]bool{}
