@@ -504,8 +504,8 @@ func TestTotalsNameTheirHours(t *testing.T) {
 		a, f := totalsApp(t)
 		setMaxVisitors(t, 10)
 		start := floodTsMs / hourMs * hourMs
+		a.RecordRequestEvent(servedAt(start + hours*hourMs)) // first, so that its row is kept
 		lossyWindow(a, 500, start)
-		a.RecordRequestEvent(servedAt(start + hours*hourMs))
 		a.flushBatch(0, false)
 		left := map[int64]bool{}
 		records := arrivedRecords(t, f.raws())
@@ -520,6 +520,20 @@ func TestTotalsNameTheirHours(t *testing.T) {
 		w := arrivedWindows(t, f.raws())[0]
 		require.Equal(t, 1+len(records), w.rowCount())
 		require.Equal(t, want > 0, w.ToolVersion == "v1")
+		rows, sent := map[int64]uint64{}, map[int64]uint64{}
+		for _, r := range wireRows(t, f.raws()) {
+			rows[r.TsMs/hourMs]++
+		}
+		for _, r := range records {
+			sent[r.Hour]++
+		}
+		for i, h := range w.Hours {
+			require.Equal(t, []uint64{rows[h], sent[h]}, []uint64{w.Rows[i], w.Records[i]})
+		}
+		require.Subset(t, w.Hours, slices.Collect(maps.Keys(rows)))
+		if want > 0 {
+			require.Subset(t, w.Hours, slices.Collect(maps.Keys(sent)))
+		}
 		require.Equal(t, []int64{start, start + hours*hourMs}, []int64{w.FirstMs, w.LastMs})
 		require.Equal(t, w.name(), arrivedReports(t, f.raws())[0].WindowID)
 	}

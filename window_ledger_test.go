@@ -5,11 +5,15 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"runtime"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/stretchr/testify/require"
 )
@@ -166,6 +170,18 @@ func TestTheProcessSaysGoodbye(t *testing.T) {
 		ledger.goodbye(context.Background())
 		require.False(t, last(t, f).Final)
 	})
+	t.Run("late requests are on their way", func(t *testing.T) {
+		a, b, f, _ := ledgerApps(t, t0)
+		ledger.live(a)
+		b.RecordRequestEvent(servedAt(t0))
+		a.httpDeliveryRunning, a.httpDeliveryDone = true, make(chan struct{})
+		time.AfterFunc(20*time.Millisecond, func() {
+			b.flushBatch(0, true)
+			close(a.httpDeliveryDone)
+		})
+		ledger.goodbye(context.Background())
+		require.Equal(t, []any{true, uint64(1)}, []any{last(t, f).Final, last(t, f).Prev})
+	})
 	t.Run("a request is open", func(t *testing.T) {
 		a, _, f, _ := ledgerApps(t, t0)
 		ledger.live(a)
@@ -246,4 +262,26 @@ func TestTheRuleHoldsUnderConcurrentFlushes(t *testing.T) {
 	_, lost, _ := judged(t, f.raws())
 	require.Empty(t, lost)
 	require.Len(t, wireRows(t, f.raws()), 24_000)
+}
+
+// The goodbye is the last thing a real process does. The child is this test
+// again: it runs the app under Caddy and gets the signal that Fly sends.
+func TestAStoppedProcessSaysGoodbye(t *testing.T) {
+	if cfg := os.Getenv("APX_LEDGER_CHILD"); cfg != "" {
+		caddy.TrapSignals()
+		require.NoError(t, caddy.Load([]byte(cfg), true))
+		require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
+		time.Sleep(10 * time.Second)
+		return
+	}
+	_, f := lossApp(t)
+	cfg := `{"admin":{"disabled":true},"apps":{"apx_stats":{"proxy_server_id":7,"machine_id":"m1","ingest":{"url":"` + f.srv.URL + `","auth_token":"k",
+		"request_events":{"enabled":true,"mode_v2":true,"visitor_totals":{"tool_version":"v1","tool_words":["curl"]}}}}}}`
+	child := exec.Command(os.Args[0], "-test.run", "^TestAStoppedProcessSaysGoodbye$")
+	child.Env = append(os.Environ(), "APX_LEDGER_CHILD="+cfg)
+	out, err := child.CombinedOutput()
+	require.NoError(t, err, string(out))
+	ws := arrivedWindows(t, f.raws())
+	require.NotEmpty(t, ws, string(out))
+	require.Equal(t, []any{true, int64(0), "m1", uint32(7)}, []any{ws[len(ws)-1].Final, ws[len(ws)-1].Open, ws[len(ws)-1].MachineID, ws[len(ws)-1].PS})
 }
