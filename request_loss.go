@@ -81,8 +81,14 @@ func addRequestLoss(l requestLoss) {
 	defer p.mu.Unlock()
 	for i := range p.l {
 		if p.l[i].WindowID == l.WindowID {
-			// Lost parts of one window differ in what they held only.
-			p.l[i].Undelivered += l.Undelivered
+			// Lost parts of one window differ in what they held, and one of the
+			// two may have been merged with an older window: keep all of both.
+			known := &p.l[i]
+			known.FirstMs, known.LastMs = min(known.FirstMs, l.FirstMs), max(known.LastMs, l.LastMs)
+			known.Sampled = max(known.Sampled, l.Sampled)
+			known.BufferFull = max(known.BufferFull, l.BufferFull)
+			known.Memory = max(known.Memory, l.Memory)
+			known.Undelivered += l.Undelivered
 			return
 		}
 	}

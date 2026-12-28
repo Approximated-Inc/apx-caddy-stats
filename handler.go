@@ -473,16 +473,13 @@ func readEdgeVerifyOutcome(r *http.Request) string {
 // the per-vhost vars handler never runs and vhost_id is unset — the
 // challenge_attempt dimension is therefore the Host string, NOT vhost_id.
 //
-// The result may still slice a request-owned backing (truncateBytes is
-// copy-free under the cap, and r.Host can be a slice of the request line
-// for absolute-form URIs); RecordChallengeAttempt clones the key strings
-// on first insert, so steady-state increments stay copy-free.
+// Always a copy: r.Host is a slice of the request line for absolute-form
+// URIs, and a buffered row would keep that whole line.
 func challengeVhost(r *http.Request) string {
 	host := r.Host
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	// Owned: the host of an absolute-form request line is a slice of that line.
 	return ownedTruncate(strings.ToLower(host), challengeVhostMaxBytes)
 }
 

@@ -11,8 +11,9 @@ import (
 )
 
 // noMemory is a 256 MB machine at one of the governor's limits, its reserve free.
-func noMemory(limit string) *memGovernor {
-	requestReserveHeld.Store(0)
+func noMemory(t *testing.T, limit string) *memGovernor {
+	t.Helper()
+	require.Zero(t, requestReserveHeld.Load(), "an earlier test still holds some of the reserve")
 	g := newMemGovernor(256<<20, stubRSS(100<<20), nil)
 	switch limit {
 	case "over the ceiling":
@@ -31,7 +32,7 @@ func reserveApp(t *testing.T, limit string) (*StatsApp, *limitIngest) {
 	t.Helper()
 	a, f := lossApp(t)
 	a.cfg.corazaMaxEvents = 1000
-	a.memGov = noMemory(limit)
+	a.memGov = noMemory(t, limit)
 	a.requestEvents.gov = a.memGov
 	return a, f
 }
@@ -118,12 +119,13 @@ func TestReserveLeavesTheSamplingOfBlockedRequests(t *testing.T) {
 		for _, row := range rows {
 			rates = append(rates, row.SampleRate)
 		}
+		releaseRequestReserve(w)
 		w.reserve = 0
 		return rates, w
 	}
 	rates, l := run(nil)
 	require.Positive(t, l.Sampled)
-	gotRates, got := run(noMemory("over the ceiling"))
+	gotRates, got := run(noMemory(t, "over the ceiling"))
 	require.Equal(t, rates, gotRates)
 	require.Equal(t, l, got)
 }
@@ -132,7 +134,7 @@ func TestReserveLeavesTheSamplingOfBlockedRequests(t *testing.T) {
 // never take more than the reserve.
 func TestReserveIsNeverExceeded(t *testing.T) {
 	const writers, each = 16, 4000
-	g := noMemory("over the ceiling")
+	g := noMemory(t, "over the ceiling")
 	r := newRequestEventRecorderV2(200_000, 2000, g)
 	done := make(chan struct{})
 	var wg sync.WaitGroup
@@ -194,6 +196,7 @@ func TestReserveIsNeverExceeded(t *testing.T) {
 	require.Len(t, rows, g.reqReserve/requestEventRowBytes(&row))
 	require.Equal(t, held(rows), w.reserve)
 	require.Positive(t, w.Memory)
+	releaseRequestReserve(w)
 }
 
 // One reserve for the process: the old and the new app of a reload, each with
@@ -203,7 +206,7 @@ func TestTwoRecordersShareTheReserve(t *testing.T) {
 	row := servedAt(floodTsMs)
 	var rs [2]*requestEventRecorder
 	for i := range rs {
-		rs[i] = newRequestEventRecorderV2(200_000, 2000, noMemory("over the ceiling"))
+		rs[i] = newRequestEventRecorderV2(200_000, 2000, noMemory(t, "over the ceiling"))
 	}
 	reserve := rs[0].gov.reqReserve
 	room := reserve / requestEventRowBytes(&row)
@@ -266,4 +269,5 @@ func TestReserveIsFreeAfterSending(t *testing.T) {
 	require.Zero(t, during, "still held while they are encoded")
 	a.reportUnshippedEvents()
 	require.Equal(t, full, fill(), "encoding failed")
+	a.reportUnshippedEvents()
 }

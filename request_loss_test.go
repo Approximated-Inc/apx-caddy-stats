@@ -236,6 +236,33 @@ func TestNeverStartedAppReportsItsWholeWindow(t *testing.T) {
 	}
 }
 
+// A report that was merged with an older window and one that wasn't share an
+// id. Whichever comes back second, the merged one keeps the older hour.
+func TestReturnedReportNeverNarrowsAKnownOne(t *testing.T) {
+	a, f := lossApp(t)
+	older := requestLoss{PS: 9730000, WindowID: "older", FirstMs: floodTsMs, LastMs: floodTsMs + 1, Sampled: 2, BufferFull: 3, Memory: 5}
+	window := requestLoss{PS: 9730000, WindowID: "window", FirstMs: floodTsMs + hourMs, LastMs: floodTsMs + hourMs + 1, Memory: 1}
+	loseRequestRows([]requestLoss{older, window}, requestLoss{}, 0) // a part comes back
+	for i := 0; i < requestLossMaxPending-1; i++ {                  // more failures: the older is merged into window
+		addRequestLoss(requestLoss{PS: 9730000, WindowID: newRequestWindowID(), FirstMs: window.FirstMs, LastMs: window.LastMs, Sampled: 1})
+	}
+	parts, _, health, ok := a.drainAndEncodeParts(false) // another flush takes the merged one
+	require.True(t, ok)
+	loseRequestRows(nil, window, 4)                             // a last part of the window as it was
+	newShipJob(parts, 0, health).lose(domainHealthDropDelivery) // and that flush fails
+	loseRequestRows([]requestLoss{window}, requestLoss{}, 0)    // the other order
+	a.flushBatch(0, false)
+
+	var got []requestLoss
+	for _, l := range arrivedReports(t, f.raws()) {
+		if l.WindowID == "window" {
+			l.Type, l.Ts, l.MachineID = "", "", ""
+			got = append(got, l)
+		}
+	}
+	require.Equal(t, []requestLoss{{PS: 9730000, WindowID: "window", FirstMs: older.FirstMs, LastMs: window.LastMs, Sampled: 2, BufferFull: 3, Memory: 6, Undelivered: 4}}, got)
+}
+
 // Halved after a 413, each half answers for its own rows of the window.
 func TestHalvesReportTheirOwnRows(t *testing.T) {
 	smallParts(t, 1<<20)
