@@ -49,7 +49,7 @@ type batchPart struct {
 	// lost part returns them to the loss map.
 	minutes, losses []challengeLossEntry
 	// reports are the request_loss rows it holds, events its request events
-	// and window theirs: a lost part puts both back (loseRequestRows).
+	// and visitor records, and window theirs: a lost part puts both back (loseRequestRows).
 	reports []requestLoss
 	events  int
 	window  requestLoss
@@ -131,7 +131,7 @@ func (w *partWriter) Write(p []byte) (int, error) {
 	w.raw += n
 	rows := bytes.Count(p[:n], newlineBytes)
 	w.cur.rows += rows
-	if bytes.HasPrefix(p, eventRowPrefix) {
+	if bytes.HasPrefix(p, eventRowPrefix) || bytes.HasPrefix(p, totalRowPrefix) {
 		w.cur.events += rows
 	}
 	return n, err
@@ -217,6 +217,7 @@ const groupBufMax = 256 << 10
 // time. A group up to groupBufMax is encoded once into a reused buffer; a
 // larger one is measured row by row first, so no large group is held.
 func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
+	id := w.window.totalsWindow()
 	idx := make([]int32, len(rows))
 	for i := range idx {
 		idx[i] = int32(i)
@@ -235,7 +236,7 @@ func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
 		group.Reset()
 		n := 0
 		for ; n < len(g) && group.Len() <= groupBufMax; n++ {
-			if err := encodeRequestEventRow(&group, ps, rows[g[n]]); err != nil {
+			if err := encodeWindowRow(&group, ps, id, rows[g[n]]); err != nil {
 				return err
 			}
 		}
@@ -252,7 +253,7 @@ func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
 				break
 			}
 			scratch.Reset()
-			if err := encodeRequestEventRow(&scratch, ps, rows[i]); err != nil {
+			if err := encodeWindowRow(&scratch, ps, id, rows[i]); err != nil {
 				return err
 			}
 			size += scratch.Len()
@@ -276,7 +277,7 @@ func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
 			w.hold = alone
 		}
 		for _, i := range g {
-			if err := encodeRequestEventRow(w, ps, rows[i]); err != nil {
+			if err := encodeWindowRow(w, ps, id, rows[i]); err != nil {
 				w.hold = false
 				return err
 			}
@@ -302,7 +303,7 @@ func (w *partWriter) fitsAlone(ps uint32, rows []requestEventRow, g []int32) (bo
 	var row bytes.Buffer
 	for _, i := range g {
 		row.Reset()
-		if err := encodeRequestEventRow(&row, ps, rows[i]); err != nil {
+		if err := encodeWindowRow(&row, ps, w.window.totalsWindow(), rows[i]); err != nil {
 			return false, err
 		}
 		if raw += row.Len(); raw > w.cut.raw || c.n > w.cut.gz {
@@ -450,6 +451,7 @@ var (
 	challengeRowPrefix = []byte(`{"_type":"challenge_attempt"`)
 	lossRowPrefix      = []byte(`{"_type":"challenge_loss"`)
 	reportRowPrefix    = []byte(`{"_type":"request_loss"`)
+	totalRowPrefix     = []byte(`{"_type":"visitor_total"`)
 )
 
 // note adds what a row the encoder wrote means to the part's settlement,
@@ -458,7 +460,7 @@ func (p *batchPart) note(row []byte) error {
 	switch {
 	case bytes.HasPrefix(row, healthRowPrefix):
 		p.health++
-	case bytes.HasPrefix(row, eventRowPrefix):
+	case bytes.HasPrefix(row, eventRowPrefix), bytes.HasPrefix(row, totalRowPrefix):
 		p.events++
 	case bytes.HasPrefix(row, reportRowPrefix):
 		var l requestLoss

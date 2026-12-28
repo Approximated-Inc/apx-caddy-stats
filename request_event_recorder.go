@@ -41,6 +41,11 @@ type requestEventRecorder struct {
 	modeV2           bool
 	blockedThreshold int
 	seenBlocked      int
+
+	// tool, when set, has a window that loses a row count its visitors
+	// (visitor_totals.go).
+	tool   *toolWords
+	totals *visitorTotals
 }
 
 // newRequestEventRecorder builds a recorder capped at maxRows rows/window
@@ -98,7 +103,11 @@ func (r *requestEventRecorder) record(row requestEventRow) {
 
 	r.window.saw(&row)
 	if r.modeV2 {
+		lost := r.window.lost()
 		r.recordV2Locked(row)
+		if r.tool != nil {
+			r.countLocked(&row, r.window.lost() > lost)
+		}
 		return
 	}
 
@@ -128,6 +137,31 @@ func (r *requestEventRecorder) recordV2Locked(row requestEventRow) {
 	r.admitLocked(row, &r.seenBlocked, factor)
 }
 
+// countLocked counts row's visitor once the window has lost a row: a lost row
+// at once, the kept ones from the buffer, a few with each request. The flush
+// counts the rest, outside r.mu.
+func (r *requestEventRecorder) countLocked(row *requestEventRow, lost bool) {
+	if r.totals == nil {
+		if !lost {
+			return
+		}
+		r.totals = newVisitorTotals(r.tool, r.gov)
+	}
+	if lost {
+		r.totals.add(row)
+	}
+	r.totals.fold(r.rows, totalsFoldStep)
+}
+
+// reserveLimit is how far rows may fill the request reserve: half of it is
+// left for the visitors of a window that loses rows, when those are counted.
+func (r *requestEventRecorder) reserveLimit() int {
+	if r.tool != nil {
+		return r.gov.reqReserve / 2
+	}
+	return r.gov.reqReserve
+}
+
 // admitLocked samples row by its load factor or the governor's pressure
 // floor, whichever is higher, and appends it. While the reserve has room the
 // floor doesn't apply. Caller holds r.mu.
@@ -135,7 +169,7 @@ func (r *requestEventRecorder) admitLocked(row requestEventRow, seen *int, facto
 	reserve := false
 	if r.gov != nil {
 		if pf := pressureSampleFloor(r.gov.pressure()); pf > factor {
-			if reserve = r.gov.requestReserveFits(requestEventRowBytes(&row)); !reserve {
+			if reserve = r.gov.requestReserveFits(requestEventRowBytes(&row), r.reserveLimit()); !reserve {
 				factor = pf
 			}
 		}
@@ -174,7 +208,7 @@ func (r *requestEventRecorder) appendLocked(row requestEventRow, rate uint16, re
 		switch {
 		case !reserve && r.gov.tryReserve(n):
 			r.reservedBytes += n
-		case r.gov.takeRequestReserve(n):
+		case r.gov.takeRequestReserve(n, r.reserveLimit()):
 			r.window.reserve += n
 		default:
 			r.window.Memory++
@@ -195,6 +229,7 @@ func (r *requestEventRecorder) drain() ([]requestEventRow, requestLoss) {
 
 	rows := r.rows
 	window := r.window
+	window.totals = r.totals
 	if r.gov != nil && r.reservedBytes > 0 {
 		r.gov.release(r.reservedBytes)
 	}
@@ -203,5 +238,6 @@ func (r *requestEventRecorder) drain() ([]requestEventRow, requestLoss) {
 	r.seen = 0
 	r.seenBlocked = 0
 	r.window = requestLoss{}
+	r.totals = nil
 	return rows, window
 }

@@ -195,14 +195,14 @@ func (g *memGovernor) tryReserve(n int) bool {
 // flush that drained it has encoded it (releaseRequestReserve).
 var requestReserveHeld atomic.Int64
 
-func (g *memGovernor) requestReserveFits(n int) bool {
-	return requestReserveHeld.Load()+int64(n) <= int64(g.reqReserve)
+func (g *memGovernor) requestReserveFits(n, limit int) bool {
+	return requestReserveHeld.Load()+int64(n) <= int64(limit)
 }
 
-func (g *memGovernor) takeRequestReserve(n int) bool {
+func (g *memGovernor) takeRequestReserve(n, limit int) bool {
 	for {
 		held := requestReserveHeld.Load()
-		if held+int64(n) > int64(g.reqReserve) {
+		if held+int64(n) > int64(limit) {
 			return false
 		}
 		if requestReserveHeld.CompareAndSwap(held, held+int64(n)) {
@@ -212,8 +212,11 @@ func (g *memGovernor) takeRequestReserve(n int) bool {
 }
 
 // releaseRequestReserve frees what a drained window's rows held of the
-// reserve, once they are encoded or given up.
-func releaseRequestReserve(window requestLoss) { requestReserveHeld.Add(-int64(window.reserve)) }
+// reserve, and its visitor totals, once they are encoded or given up.
+func releaseRequestReserve(window requestLoss) {
+	requestReserveHeld.Add(-int64(window.reserve))
+	window.totals.release()
+}
 
 // release returns n previously reserved bytes to the budget — called
 // when a buffer drains its accumulated bytes for the window. Clamps at

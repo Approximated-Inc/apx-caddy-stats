@@ -71,6 +71,12 @@ type requestEventRow struct {
 // from client_ip at ingest. status and sample_rate are uint16s emitted as
 // numbers via writeUint32 (cast).
 func encodeRequestEventRow(w io.Writer, ps uint32, row requestEventRow) error {
+	return encodeWindowRow(w, ps, "", row)
+}
+
+// encodeWindowRow adds the window's id as window_id to a row of a window with
+// visitor totals (requestLoss.totalsWindow), and nothing without one.
+func encodeWindowRow(w io.Writer, ps uint32, window string, row requestEventRow) error {
 	var b strings.Builder
 	b.Grow(448)
 	b.WriteByte('{')
@@ -134,6 +140,10 @@ func encodeRequestEventRow(w io.Writer, ps uint32, row requestEventRow) error {
 	}
 	if row.TestRequest {
 		b.WriteString(`,"test_request":true`)
+	}
+	if window != "" {
+		b.WriteByte(',')
+		writeString(&b, "window_id", window)
 	}
 	b.WriteString("}\n")
 	_, err := w.Write([]byte(b.String()))

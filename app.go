@@ -178,6 +178,9 @@ type RequestEventsConfig struct {
 	// NON-served rows sample under load (mode_v2 only). <=0 → default 2000.
 	// Served rows ignore this entirely (unsampled).
 	BlockedSampleThreshold int `json:"blocked_sample_threshold,omitempty"`
+	// VisitorTotals has a window that loses rows count its visitors (mode_v2
+	// only). Absent: nothing is counted. Emitted only for images that know it.
+	VisitorTotals *VisitorTotalsConfig `json:"visitor_totals,omitempty"`
 }
 
 // StatsApp is the top-level Caddy App. One per Caddy process. Owns the
@@ -570,6 +573,7 @@ func (a *StatsApp) Provision(ctx caddy.Context) error {
 				intDefault(a.Ingest.RequestEvents.BlockedSampleThreshold, 2000),
 				a.memGov,
 			)
+			a.requestEvents.tool = newToolWords(a.Ingest.RequestEvents.VisitorTotals)
 		} else {
 			a.requestEvents = newRequestEventRecorder(
 				intDefault(a.Ingest.RequestEvents.MaxRows, 200_000),
@@ -1758,6 +1762,7 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 	// on its own). A window that left rows out is reported with this flush.
 	reqEventRows, window := a.drainRequestEvents()
 	defer releaseRequestReserve(window)
+	window.claimTotals(reqEventRows)
 	addRequestLoss(window)
 	lossReports := takeRequestLoss(a.ProxyServerIDValue)
 
@@ -1793,7 +1798,7 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 		len(ipSnap.topkRows) + len(ipSnap.sampled) +
 		len(ipSnap.prefix) + len(ipSnap.ipSni) +
 		len(fpSnap) + len(fpIpSnap) + len(corazaSnap) +
-		len(challengeSnap) + len(challengeLossRows) + len(lossReports) + len(edgeVerifySnap) + len(reqEventRows) + len(l4BlockSnap) + len(nodeStateRows) + healthRows
+		len(challengeSnap) + len(challengeLossRows) + len(lossReports) + len(edgeVerifySnap) + len(reqEventRows) + int(window.Visitors) + len(l4BlockSnap) + len(nodeStateRows) + healthRows
 	metricBufferSize.Set(float64(rowCount))
 
 	parts, err := encodeBatchFn(batchParts{machineID: a.machineID, nodeStates: nodeStateRows, domainHealth: healthFrame, challengeLoss: challengeLossRows, requestLoss: lossReports, window: window, limits: ingestLimits}, a.ProxyServerIDValue, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, l4BlockSnap)
@@ -2188,11 +2193,14 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 			}
 			gz.cur.reports = append(gz.cur.reports, l)
 		}
+		if err := encodeVisitorTotals(gz, parts.window); err != nil {
+			return err
+		}
 		if split {
 			return gz.writeEventsByIP(proxyServerID, reqEventRows)
 		}
 		for _, row := range reqEventRows {
-			if err := encodeRequestEventRow(gz, proxyServerID, row); err != nil {
+			if err := encodeWindowRow(gz, proxyServerID, parts.window.totalsWindow(), row); err != nil {
 				return err
 			}
 		}
