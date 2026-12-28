@@ -33,23 +33,14 @@ type requestLoss struct {
 	Memory      uint64 `json:"memory"`      // past the buffer's share or the process's ceiling
 	Undelivered uint64 `json:"undelivered"` // kept, but their batch or part never arrived
 
-	// Visitors is how many visitor_total records the window sends, with the
-	// version of the tool list they were counted by (visitor_totals.go). Absent
-	// without totals.
-	Visitors    uint64 `json:"visitors,omitempty"`
-	ToolVersion string `json:"tool_version,omitempty"`
-
 	reserve int            // bytes the kept rows hold of the recorder's reserve
-	totals  *visitorTotals // of the window just drained only
-	counted bool           // its recorder counts the visitors of a lossy window
+	row     *windowRow     // its place in the ledger, with the setting on
+	totals  *visitorTotals // of its visitors, if it lost any row
 }
 
 // saw widens the window to a row the recorder was handed.
 func (l *requestLoss) saw(row *requestEventRow) {
-	ms := row.TsUnixMs
-	if ms == 0 {
-		ms = int64(row.TsUnixSec) * 1000 // legacy rows carry seconds only
-	}
+	ms := row.ms()
 	if l.FirstMs == 0 || ms < l.FirstMs {
 		l.FirstMs = ms
 	}
@@ -84,7 +75,7 @@ func addRequestLoss(l requestLoss) {
 	if l.lost() == 0 {
 		return
 	}
-	l.totals = nil // the batch has them
+	l.row, l.totals = nil, nil // the batch has them
 	p := &pendingRequestLoss
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -112,8 +103,6 @@ func addRequestLoss(l requestLoss) {
 			continue
 		}
 		old, next := p.l[oldest], &p.l[i]
-		old.dropTotals()
-		next.dropTotals()
 		next.FirstMs, next.LastMs = min(next.FirstMs, old.FirstMs), max(next.LastMs, old.LastMs)
 		next.add(old)
 		p.l = slices.Delete(p.l, oldest, oldest+1)
@@ -139,14 +128,12 @@ func takeRequestLoss(ps uint32) (out []requestLoss) {
 }
 
 // loseRequestRows puts back what a lost batch or part held: its reports, and
-// its request events and visitor records as undelivered rows of their window.
+// its request events as undelivered rows of their window.
 func loseRequestRows(reports []requestLoss, window requestLoss, events int) {
 	for _, l := range reports {
-		l.dropTotals()
 		addRequestLoss(l)
 	}
 	if events > 0 {
-		window.dropTotals()
 		window.Undelivered += uint64(events)
 		addRequestLoss(window)
 	}

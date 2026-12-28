@@ -46,6 +46,8 @@ type requestEventRecorder struct {
 	// (visitor_totals.go).
 	tool   *toolWords
 	totals *visitorTotals
+	// pendingMs is the time of the window's first request in the ledger.
+	pendingMs int64
 }
 
 // newRequestEventRecorder builds a recorder capped at maxRows rows/window
@@ -101,6 +103,7 @@ func (r *requestEventRecorder) record(row requestEventRow) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	ledger.stamp(r, &row)
 	r.window.saw(&row)
 	if r.modeV2 {
 		if r.tool == nil {
@@ -225,13 +228,15 @@ func (r *requestEventRecorder) appendLocked(row requestEventRow, rate uint16, re
 // reservation, and resets the window, returning the rows plus the window's
 // request times and what was left out of it. Rows from the reserve keep their
 // bytes until releaseRequestReserve(window).
-func (r *requestEventRecorder) drain() ([]requestEventRow, requestLoss) {
+func (r *requestEventRecorder) drain() ([]requestEventRow, requestLoss) { return r.drainAs(drainTick) }
+
+func (r *requestEventRecorder) drainAs(kind drainKind) ([]requestEventRow, requestLoss) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	rows := r.rows
 	window := r.window
-	window.totals, window.counted = r.totals, r.tool != nil
+	window.totals, window.row = r.totals, ledger.take(r, kind)
 	if r.gov != nil && r.reservedBytes > 0 {
 		r.gov.release(r.reservedBytes)
 	}

@@ -111,6 +111,11 @@ func (h *StatsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next ca
 		foldID, folded = lookupFoldHost(*table, r.Host)
 	}
 
+	if ledger.started.Load() {
+		ledger.open.Add(1)
+		defer ledger.open.Add(-1)
+	}
+
 	start := time.Now()
 	if h.app.RequestEventsModeV2() {
 		var failureTrace *upstreamFailureTrace

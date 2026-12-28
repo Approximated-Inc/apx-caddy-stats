@@ -1,10 +1,8 @@
 package apxstats
 
 import (
-	"fmt"
 	"hash/maphash"
 	"io"
-	"math/rand/v2"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -22,6 +20,8 @@ type VisitorTotalsConfig struct {
 }
 
 const (
+	hourMs = int64(3_600_000)
+
 	totalsChunk    = 64
 	totalsFoldStep = 64
 	// maxErrorPaths is the app's path scan threshold: more never changes a decision.
@@ -34,7 +34,7 @@ const (
 	// and the known user agents, a visitor with its place in the index, and
 	// the paths of one with an error.
 	totalsFixedBytes = leftBuckets*8 + 48<<10
-	visitorBytes     = 48 + 64
+	visitorBytes     = 56 + 76
 	pathsBytes       = maxErrorPaths * 4
 )
 
@@ -144,7 +144,7 @@ func (t *visitorTotals) add(row *requestEventRow) {
 	if err != nil {
 		return // the app refuses such a row
 	}
-	key := visitorKey{ip: addr.As16(), hour: uint32(row.TsUnixMs / 3_600_000)}
+	key := visitorKey{ip: addr.As16(), hour: uint32(row.TsUnixMs / hourMs)}
 	origin := row.FrontProxy == "" && (row.Disposition == dispServed || row.Disposition == dispChallengePassedPrior)
 	is4xx := origin && row.Status >= 400 && row.Status < 500
 	tool := t.isTool(row.UA)
@@ -315,60 +315,32 @@ func (w *toolWords) match(ua string) bool {
 	return false
 }
 
-// claimTotals states in the window's report how many records it sends. The
-// app judges by them only if all of them arrive. Records name their hour, but
-// what was left out doesn't, so it is sent for each hour of the window. A
-// window over more than two (a clock that jumped) claims nothing.
-func (l *requestLoss) claimTotals(rows []requestEventRow) {
-	t := l.totals
-	if t == nil {
-		return
-	}
-	t.fold(rows, len(rows))
-	if t.off || t.n == 0 || l.lastHour()-l.firstHour() > 1 {
-		return
-	}
-	l.Visitors, l.ToolVersion = uint64(t.n), t.tool.version
-	if t.left != nil {
-		l.Visitors += uint64(l.lastHour() - l.firstHour() + 1)
-	}
+// claimed says whether the window's records stand for all of its requests. The
+// ledger then states how many there are. Records name their hour, but what was
+// left out doesn't, so it is sent for each hour of the window. A window over
+// more than two (a machine that slept) claims nothing.
+func (l *requestLoss) claimed() bool {
+	return l.row != nil && l.totals != nil && !l.totals.off && l.lastHour()-l.firstHour() <= 1
 }
 
-func (l *requestLoss) firstHour() int64 { return l.FirstMs / 3_600_000 }
-func (l *requestLoss) lastHour() int64  { return l.LastMs / 3_600_000 }
+func (l *requestLoss) firstHour() int64 { return l.FirstMs / hourMs }
+func (l *requestLoss) lastHour() int64  { return l.LastMs / hourMs }
 
-// dropTotals withdraws the claim: some of the records it counts are lost.
-func (l *requestLoss) dropTotals() {
-	l.Undelivered += l.Visitors
-	l.Visitors, l.ToolVersion, l.totals = 0, "", nil
-}
-
-// processMark starts every window name of this process while visitors are
-// counted. Two on one machine tell the app that a process ended, and maybe
-// without its last report.
-var processMark = fmt.Sprintf("%08x-", rand.Uint32())
-
-// rowWindow is the window_id of the window's rows. With the setting on each
-// row has one: the window's own if it lost any, so that the app waits for the
-// report and doesn't count rows and records both, else the bare processMark.
-// A row without is from an image or config that may leave rows out unsaid, and
-// the app then uses no totals.
+// rowWindow is the window_id of the window's request rows, "" without the
+// setting. The app takes a row that names no window it knows for one of an
+// image or config that may leave rows out unsaid.
 func (l *requestLoss) rowWindow() string {
-	switch {
-	case !l.counted:
+	if l.row == nil {
 		return ""
-	case l.lost() > 0:
-		return l.WindowID
-	default:
-		return processMark
 	}
+	return l.row.name()
 }
 
 // encodeVisitorTotals writes a claimed window's `visitor_total` NDJSON lines:
 // one per visitor and hour, then one per hour, for the client IP "::", with
 // what was left out.
 func encodeVisitorTotals(w io.Writer, l requestLoss) error {
-	if l.Visitors == 0 {
+	if !l.claimed() {
 		return nil
 	}
 	t := l.totals

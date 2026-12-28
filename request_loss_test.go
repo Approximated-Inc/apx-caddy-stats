@@ -12,8 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const hourMs = int64(3_600_000)
-
 func pendingReports() []requestLoss {
 	pendingRequestLoss.mu.Lock()
 	defer pendingRequestLoss.mu.Unlock()

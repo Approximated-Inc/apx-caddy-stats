@@ -55,6 +55,14 @@ type requestEventRow struct {
 	V2                    bool
 }
 
+// ms is the row's time in epoch milliseconds. Legacy rows carry seconds only.
+func (row *requestEventRow) ms() int64 {
+	if row.TsUnixMs == 0 {
+		return int64(row.TsUnixSec) * 1000
+	}
+	return row.TsUnixMs
+}
+
 // encodeRequestEventRow writes one NDJSON line for a raw request_event row.
 // Format (field order is part of the Phoenix contract):
 //

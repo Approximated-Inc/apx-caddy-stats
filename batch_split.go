@@ -49,7 +49,7 @@ type batchPart struct {
 	// lost part returns them to the loss map.
 	minutes, losses []challengeLossEntry
 	// reports are the request_loss rows it holds, events its request events
-	// and visitor records, and window theirs: a lost part puts both back (loseRequestRows).
+	// and window theirs: a lost part puts both back (loseRequestRows).
 	reports []requestLoss
 	events  int
 	window  requestLoss
@@ -131,7 +131,7 @@ func (w *partWriter) Write(p []byte) (int, error) {
 	w.raw += n
 	rows := bytes.Count(p[:n], newlineBytes)
 	w.cur.rows += rows
-	if bytes.HasPrefix(p, eventRowPrefix) || bytes.HasPrefix(p, totalRowPrefix) {
+	if bytes.HasPrefix(p, eventRowPrefix) {
 		w.cur.events += rows
 	}
 	return n, err
@@ -451,7 +451,6 @@ var (
 	challengeRowPrefix = []byte(`{"_type":"challenge_attempt"`)
 	lossRowPrefix      = []byte(`{"_type":"challenge_loss"`)
 	reportRowPrefix    = []byte(`{"_type":"request_loss"`)
-	totalRowPrefix     = []byte(`{"_type":"visitor_total"`)
 )
 
 // note adds what a row the encoder wrote means to the part's settlement,
@@ -460,7 +459,7 @@ func (p *batchPart) note(row []byte) error {
 	switch {
 	case bytes.HasPrefix(row, healthRowPrefix):
 		p.health++
-	case bytes.HasPrefix(row, eventRowPrefix), bytes.HasPrefix(row, totalRowPrefix):
+	case bytes.HasPrefix(row, eventRowPrefix):
 		p.events++
 	case bytes.HasPrefix(row, reportRowPrefix):
 		var l requestLoss
