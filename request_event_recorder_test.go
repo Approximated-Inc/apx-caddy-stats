@@ -13,9 +13,9 @@ func TestRequestEventRecorder_BelowThreshold_KeepsAllSampleRate1(t *testing.T) {
 	for i := 0; i < n; i++ {
 		r.record(requestEventRow{VhostID: uint32(i)})
 	}
-	rows, overflow := r.drain()
+	rows, window := r.drain()
 	require.Len(t, rows, n)
-	require.Zero(t, overflow)
+	require.Zero(t, window.BufferFull+window.Memory)
 	for _, row := range rows {
 		require.Equal(t, uint16(1), row.SampleRate)
 	}
@@ -49,9 +49,9 @@ func TestRequestEventRecorder_Cap_OverflowCounts(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		r.record(requestEventRow{VhostID: uint32(i)})
 	}
-	rows, overflow := r.drain()
+	rows, window := r.drain()
 	require.Len(t, rows, 5)
-	require.Equal(t, uint64(15), overflow)
+	require.Equal(t, uint64(15), window.BufferFull)
 }
 
 func TestRequestEventRecorder_DrainResetsWindow(t *testing.T) {
@@ -59,13 +59,13 @@ func TestRequestEventRecorder_DrainResetsWindow(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		r.record(requestEventRow{VhostID: uint32(i)})
 	}
-	_, overflow := r.drain()
-	require.Equal(t, uint64(15), overflow)
+	_, window := r.drain()
+	require.Equal(t, uint64(15), window.BufferFull)
 
 	// Second drain: window reset -> empty + no overflow.
-	rows, overflow := r.drain()
+	rows, window := r.drain()
 	require.Empty(t, rows)
-	require.Zero(t, overflow)
+	require.Zero(t, window.BufferFull+window.Memory)
 
 	// Recording below threshold again yields SampleRate=1 (seen reset).
 	r2 := newRequestEventRecorder(1000, 10, nil)
@@ -85,6 +85,7 @@ func TestRequestEventRecorder_GovernorByteBudget_DropsAndCounts(t *testing.T) {
 	// Exhaust the share budget externally: every row the sampler keeps
 	// must fail tryReserve → dropped + counted in overflow, never appended.
 	g := newMemGovernor(1_000_000, stubRSS(0), nil)
+	g.reqReserve = 0
 	require.True(t, g.tryReserve(int(g.shareBudget)))
 
 	r := newRequestEventRecorder(1_000, 0, g)
@@ -92,9 +93,9 @@ func TestRequestEventRecorder_GovernorByteBudget_DropsAndCounts(t *testing.T) {
 	for i := 0; i < n; i++ {
 		r.record(requestEventRow{Path: "/p", UA: "ua"})
 	}
-	rows, overflow := r.drain()
+	rows, window := r.drain()
 	require.Empty(t, rows, "no row may buffer past the share budget")
-	require.Positive(t, overflow, "budget-rejected rows must count as overflow")
+	require.Positive(t, window.Memory, "budget-rejected rows must count as overflow")
 	require.Equal(t, int64(g.shareBudget), g.bufferBytes.Load(),
 		"rejected rows must not leak reservations")
 }
@@ -105,14 +106,15 @@ func TestRequestEventRecorder_PressureDrivenSampling(t *testing.T) {
 	// threshold (0) would never sample.
 	g := newMemGovernor(1<<30, stubRSS(0), nil)
 	require.True(t, g.tryReserve(int(float64(g.shareBudget)*0.9)))
+	g.reqReserve = 0 // the reserve is used up
 
 	r := newRequestEventRecorder(100_000, 0, g)
 	const n = 200
 	for i := 0; i < n; i++ {
 		r.record(requestEventRow{})
 	}
-	rows, overflow := r.drain()
-	require.Zero(t, overflow, "plenty of byte budget remains — no hard drops expected")
+	rows, window := r.drain()
+	require.Zero(t, window.BufferFull+window.Memory, "plenty of byte budget remains — no hard drops expected")
 	require.NotEmpty(t, rows)
 	require.Less(t, len(rows), n/2, "pressure must shed a meaningful share of rows")
 	for _, row := range rows {
@@ -129,9 +131,9 @@ func TestRequestEventRecorder_NoPressure_NoSampling(t *testing.T) {
 	for i := 0; i < n; i++ {
 		r.record(requestEventRow{Path: "/p"})
 	}
-	rows, overflow := r.drain()
+	rows, window := r.drain()
 	require.Len(t, rows, n)
-	require.Zero(t, overflow)
+	require.Zero(t, window.BufferFull+window.Memory)
 	for _, row := range rows {
 		require.Equal(t, uint16(1), row.SampleRate)
 	}
@@ -160,8 +162,8 @@ func TestRequestEventRecorderV2_ServedUnsampled(t *testing.T) {
 	for i := 0; i < n; i++ {
 		r.record(requestEventRow{Disposition: dispServed, VhostID: uint32(i)})
 	}
-	rows, overflow := r.drain()
-	require.Zero(t, overflow)
+	rows, window := r.drain()
+	require.Zero(t, window.BufferFull+window.Memory)
 	require.Len(t, rows, n, "served rows must not be sampled in v2")
 	for _, row := range rows {
 		require.Equal(t, uint16(1), row.SampleRate)

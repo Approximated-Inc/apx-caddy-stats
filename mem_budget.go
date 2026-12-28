@@ -27,6 +27,11 @@ const (
 	// the OOM-prevention backstop under which baseline + buffers +
 	// off-heap (goroutine stacks, mmap'd CRS/geoip pages) must all fit.
 	rssCeilingFraction = 0.80
+	// requestReserveFraction is held back for request rows alone, on top of
+	// both limits and once per process: 5 MB of 256, some 9,000 ordinary rows.
+	// Without it, whatever fills the memory for a moment also costs the record
+	// of every request in it.
+	requestReserveFraction = 0.02
 
 	// minTotalRAMBytes floors a successful-but-implausible detection so
 	// a bad reading can't produce a tiny/zero budget. 128MB.
@@ -86,6 +91,7 @@ type memGovernor struct {
 	totalRAM    uint64
 	shareBudget uint64 // bufferShareFraction * totalRAM
 	rssCeiling  uint64 // rssCeilingFraction * totalRAM
+	reqReserve  int    // requestReserveFraction * totalRAM, used by the request recorder only
 	baselineRSS uint64 // RSS at construction; pressure() rescales above it
 
 	bufferBytes atomic.Int64  // bytes currently reserved by governed buffers
@@ -105,6 +111,7 @@ func newMemGovernor(totalRAM uint64, readRSS func() (uint64, bool), logger *zap.
 		totalRAM:    totalRAM,
 		shareBudget: uint64(bufferShareFraction * float64(totalRAM)),
 		rssCeiling:  uint64(rssCeilingFraction * float64(totalRAM)),
+		reqReserve:  int(requestReserveFraction * float64(totalRAM)),
 		readRSS:     readRSS,
 		logger:      logger,
 	}
@@ -182,6 +189,31 @@ func (g *memGovernor) tryReserve(n int) bool {
 		}
 	}
 }
+
+// requestReserveHeld is what the rows kept through the reserve hold, those of
+// every app in the process: a reload has two alive. A row counts until the
+// flush that drained it has encoded it (releaseRequestReserve).
+var requestReserveHeld atomic.Int64
+
+func (g *memGovernor) requestReserveFits(n int) bool {
+	return requestReserveHeld.Load()+int64(n) <= int64(g.reqReserve)
+}
+
+func (g *memGovernor) takeRequestReserve(n int) bool {
+	for {
+		held := requestReserveHeld.Load()
+		if held+int64(n) > int64(g.reqReserve) {
+			return false
+		}
+		if requestReserveHeld.CompareAndSwap(held, held+int64(n)) {
+			return true
+		}
+	}
+}
+
+// releaseRequestReserve frees what a drained window's rows held of the
+// reserve, once they are encoded or given up.
+func releaseRequestReserve(window requestLoss) { requestReserveHeld.Add(-int64(window.reserve)) }
 
 // release returns n previously reserved bytes to the budget — called
 // when a buffer drains its accumulated bytes for the window. Clamps at

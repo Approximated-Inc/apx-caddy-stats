@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest"
 )
 
 // arrivedRows is what an ingest received, per client IP: request ids,
@@ -283,6 +285,7 @@ func TestCompressibleBusyIPShipsInOneBody(t *testing.T) {
 	f := newLimitIngest(t, appMaxBody, appMaxRaw)
 	f.keep = true
 	a := floodApp(t, f.srv.URL)
+	a.logger = zaptest.NewLogger(t, zaptest.Level(zap.WarnLevel)) // says why a delivery failed
 	rng := rand.New(rand.NewSource(11))
 	ua := string(bytes.Repeat([]byte("a"), 260))
 	for i := 1; i <= 93_000; i++ {
@@ -854,7 +857,7 @@ func TestWaitingFlushesLeaveTheNextWindowAsOnMain(t *testing.T) {
 	}
 	r := a.requestEvents
 	r.mu.Lock()
-	rows, overflow, pressure := r.rows, r.overflow, g.pressure()
+	rows, overflow, pressure := r.rows, r.window.BufferFull+r.window.Memory, g.pressure()
 	r.mu.Unlock()
 	r.drain() // a small final flush
 	close(gate)
