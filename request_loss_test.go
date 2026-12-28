@@ -163,6 +163,8 @@ func TestLostBatchIsReportedByTheNextFlush(t *testing.T) {
 			require.NoError(t, a.Start())
 			require.NoError(t, a.Stop())
 			<-a.shipDone
+			// The retired delivery picks the report up too and hands it on.
+			awaitHTTPRetirementIdle(t, a)
 		},
 		"retired, no slot free": func(t *testing.T, a *StatsApp, _ *limitIngest) {
 			for acquireRetiredSlot() {
