@@ -16,6 +16,14 @@ import (
 func resetOverload(t *testing.T) {
 	t.Helper()
 	clear := func() {
+		// A released sampler can still be on its way out, or even in, and the
+		// next test swaps what it reads.
+		overload.mu.Lock()
+		done, live := overload.done, len(overload.owners)
+		overload.mu.Unlock()
+		if done != nil && live == 0 {
+			<-done
+		}
 		overload.cfg.Store(nil)
 		overload.level.Store(0)
 		nodeStates.reset()

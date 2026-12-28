@@ -69,7 +69,10 @@ func validL4BlockReason(reason string) bool {
 }
 
 func (h *L4BlockHandler) Handle(cx *layer4.Connection, next layer4.Handler) error {
-	h.app.recordL4BlockAt(readClientIPFromCx(cx), h.Reason, uint32(time.Now().Unix()/60))
+	if app := h.app.receiver(); app != nil {
+		app.recordL4BlockAt(readClientIPFromCx(cx), h.Reason, uint32(time.Now().Unix()/60))
+		app.intake.RUnlock()
+	}
 	return next.Handle(cx)
 }
 

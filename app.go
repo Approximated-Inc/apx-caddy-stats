@@ -260,6 +260,16 @@ type StatsApp struct {
 	domainHealthRetired atomic.Bool
 	started             atomic.Bool // Start ran; Cleanup retires health otherwise
 
+	// intake is held while a detection or a layer 4 record is written, and
+	// closed before the last delivery collects them (receiver).
+	intake       sync.RWMutex
+	intakeClosed bool
+
+	// undecided says that Caddy hasn't accepted this app's config, and may
+	// never do so. Until then the app leaves the lists that all apps of the
+	// process share (losses and node states) to the one that serves.
+	undecided atomic.Bool
+
 	overflow         uint64     // count of distinct new keys dropped due to MaxBufferRows
 	overflowLogMu    sync.Mutex // guards overflowLoggedAt (cross-shard)
 	overflowLoggedAt time.Time  // first-overflow log throttle (zero = never logged)
@@ -590,7 +600,18 @@ func (a *StatsApp) Provision(ctx caddy.Context) error {
 	// Publish this app to the global Coraza audit-log writer. The writer
 	// is registered by a package init() with no app handle, so it loads
 	// the live app from here. Set last, after all state is initialized.
-	corazaApp.Store(a)
+	if hook, ok := any(ctx).(interface{ OnActive(func()) }); ok {
+		// Another config serves until this one is accepted. The first has
+		// none before it, and its http can start before this app.
+		corazaApp.CompareAndSwap(nil, a)
+		a.undecided.Store(true)
+		hook.OnActive(func() {
+			corazaApp.Store(a)
+			a.undecided.Store(false)
+		})
+	} else {
+		corazaApp.Store(a)
+	}
 	return nil
 }
 
@@ -682,7 +703,8 @@ func (a *StatsApp) Stop() error {
 	// Detach from the Coraza audit-log writer first so in-flight Write
 	// calls no-op rather than record into an app that's draining. Only
 	// clear if we're still the published app (a hot-reload may have
-	// already swapped in the replacement app's pointer at its Provision).
+	// already swapped in the replacement app's pointer when its config
+	// was accepted, or at its Provision on a Caddy without that hook).
 	corazaApp.CompareAndSwap(a, nil)
 	start := time.Now()
 	a.stopOnce.Do(func() {
@@ -717,12 +739,14 @@ func (a *StatsApp) Stop() error {
 func (a *StatsApp) Cleanup() error {
 	if !a.started.Load() {
 		a.retireDomainHealth()
+		corazaApp.CompareAndSwap(a, nil)
+		a.closeIntake()
 		// Its request events never ship either, nor do those of requests that
 		// finish later (finishHTTPRecord): the live instance reports them.
 		a.unloaded.Store(true)
 		a.reportUnshippedEvents()
-		// corazaApp may keep this app until the next Provision, and the table is
-		// the only part of it that grows with the number of domains.
+		// Layer 4 may keep this app for as long as a connection lasts, and the
+		// table is the only part of it that grows with the number of domains.
 		a.FoldHosts = nil
 	}
 	return nil
@@ -1623,6 +1647,7 @@ func (a *StatsApp) flushLoop() {
 			if testHookFinalDrain != nil {
 				testHookFinalDrain()
 			}
+			a.closeIntake()
 			parts, _, health, ok := a.drainAndEncodeParts(false)
 			if ok {
 				j := newShipJob(parts, a.cfg.shutdownMaxRetries, health)
@@ -1728,8 +1753,11 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 	var l4BlockSnap map[l4BlockKey]uint64
 	var nodeStateRows []nodeStateMinute
 	flushTs := uint32(time.Now().Unix() / 60)
+	shared := !a.undecided.Load()
 	if !httpOnly {
-		nodeStateRows = drainNodeStateRows()
+		if shared {
+			nodeStateRows = drainNodeStateRows()
+		}
 		l4SniSnap = a.drainL4SniRows()
 		ipSnap = a.l4IpSnapshot()
 		fpSnap = a.fingerprintSnapshot()
@@ -1738,7 +1766,10 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 		l4BlockSnap = a.l4BlockSnapshot(flushTs)
 	}
 	challengeSnap := a.challengeSnapshot()
-	challengeLossRows := takeChallengeLoss(a.ProxyServerIDValue)
+	var challengeLossRows []challengeLossEntry
+	if shared {
+		challengeLossRows = takeChallengeLoss(a.ProxyServerIDValue)
+	}
 	carry := newChallengeCarry(a.ProxyServerIDValue, challengeSnap, challengeLossRows)
 	edgeVerifySnap := a.edgeVerifySnapshot()
 	var healthFrame *domainHealthFrame
@@ -1759,7 +1790,10 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 	reqEventRows, window := a.drainRequestEvents()
 	defer releaseRequestReserve(window)
 	addRequestLoss(window)
-	lossReports := takeRequestLoss(a.ProxyServerIDValue)
+	var lossReports []requestLoss
+	if shared {
+		lossReports = takeRequestLoss(a.ProxyServerIDValue)
+	}
 
 	if a.logger != nil {
 		a.logger.Debug("apx_stats: flushOnce summary",

@@ -69,7 +69,10 @@ func (h *FingerprintHandler) Handle(cx *layer4.Connection, next layer4.Handler) 
 	}
 
 	ip := readClientIPFromCx(cx) // reuse l4_handler.go helper (D3); "" if unparseable
-	h.app.RecordFingerprint(ja3, ja4, ip)
+	if app := h.app.receiver(); app != nil {
+		app.RecordFingerprint(ja3, ja4, ip)
+		app.intake.RUnlock()
+	}
 
 	return next.Handle(cx)
 }
