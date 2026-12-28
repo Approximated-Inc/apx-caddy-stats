@@ -81,10 +81,15 @@ func capPath(p string) string {
 	if i := strings.IndexByte(p, '#'); i >= 0 {
 		p = p[:i]
 	}
-	return ownedTruncate(p, requestEventPathMaxBytes)
+	return ownedTruncate(strings.ToValidUTF8(p, "\uFFFD"), requestEventPathMaxBytes)
 }
 
-const requestEventPathMaxBytes = 1024
+// Limits of the text as sent: invalid bytes are repaired before the cut, since
+// each grows to three in JSON. The app cuts longer text again.
+const (
+	requestEventPathMaxBytes = 1024
+	requestEventUAMaxBytes   = 512
+)
 
 // capUA truncates a user-agent to <=512 bytes UTF-8-safe. Copy-free under
 // the cap (truncateBytes, not ownedTruncate) is safe here: header VALUES
@@ -92,5 +97,5 @@ const requestEventPathMaxBytes = 1024
 // a string([]byte) copy), never request-line slices — buffering one pins
 // only its own bytes.
 func capUA(ua string) string {
-	return truncateBytes(ua, 512)
+	return truncateBytes(strings.ToValidUTF8(ua, "\uFFFD"), requestEventUAMaxBytes)
 }
