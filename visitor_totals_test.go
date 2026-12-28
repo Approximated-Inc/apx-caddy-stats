@@ -388,6 +388,7 @@ func TestLostTotalsAreNotClaimed(t *testing.T) {
 		"never encoded": func(_ *testing.T, a *StatsApp, _ *limitIngest) { a.reportUnshippedEvents() },
 		"records lost, rows and report kept": func(t *testing.T, a *StatsApp, f *limitIngest) {
 			parts, _, _, _ := a.drainAndEncodeParts(false)
+			require.Equal(t, 250+250, parts[0].events, "kept rows and records")
 			parts[0].split = true
 			halves, err := halve(parts[0], 1) // the report alone
 			require.NoError(t, err)
@@ -504,6 +505,100 @@ func TestTheUnspecifiedAddressHasNoRecord(t *testing.T) {
 	require.Len(t, records, 2)
 	require.NotEqual(t, "::", records[0].ClientIP)
 	require.EqualValues(t, 3, records[1].LeftOther[leftBucketOf("::")])
+}
+
+// Who may take whose place at the cap, and what a visitor's paths hold.
+func TestVisitorsAtTheCap(t *testing.T) {
+	setMaxVisitors(t, 3)
+	totals := newVisitorTotals(newToolWords(testTools), nil)
+	defer totals.release()
+	add := func(ip string, status uint16, ua, path string) {
+		row := servedAt(floodTsMs)
+		row.ClientIP, row.Status, row.UA, row.PathBucket = ip, status, ua, path
+		totals.add(&row)
+	}
+	has := func() (out []string) {
+		for i := range totals.n {
+			out = append(out, ipString(totals.at(uint32(i)).key.ip))
+		}
+		return out
+	}
+	add("192.0.2.1", 404, "b", "/a")
+	add("192.0.2.2", 200, "curl/8", "/")
+	add("192.0.2.3", 200, "b", "/")
+	add("192.0.2.4", 200, "b", "/")
+	require.Equal(t, []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"}, has(), "a clean one takes no place")
+	add("192.0.2.5", 404, "b", "/a")
+	require.Equal(t, []string{"192.0.2.1", "192.0.2.2", "192.0.2.5"}, has(), "one with an error takes a clean one's")
+	add("192.0.2.6", 404, "b", "/a")
+	require.Equal(t, []string{"192.0.2.1", "192.0.2.2", "192.0.2.5"}, has(), "none is left that is clean")
+
+	for range 40 {
+		add("192.0.2.1", 404, "b", "/a")
+	}
+	for i := range 30 {
+		require.EqualValues(t, min(i+1, maxErrorPaths), totals.at(0).npaths)
+		add("192.0.2.1", 404, "b", fmt.Sprintf("/b%d", i))
+	}
+}
+
+func ipString(ip [16]byte) string { return netip.AddrFrom16(ip).Unmap().String() }
+
+// The app joins these with what ClickHouse computes. The numbers are its
+// xxHash64(path_bucket) & 0xffffffff and xxHash64(client_ip) % 16384.
+func TestHashesAreClickHouses(t *testing.T) {
+	require.EqualValues(t, 577748146, pathHash("/wp-login.php"))
+	require.EqualValues(t, 2651570583, pathHash("/\u00e9/x"))
+	totals := &visitorTotals{}
+	for ip, bucket := range map[string]int{"192.0.2.7": 8943, "2001:db8::7": 6342} {
+		totals.leave(netip.MustParseAddr(ip).As16(), 5, 6)
+		require.Equal(t, [2]uint32{5, 6}, totals.left[bucket], ip)
+	}
+}
+
+// The last request of a window is the first it loses: the flush counts what
+// the requests after it would have.
+func TestTheFlushCountsTheRest(t *testing.T) {
+	a, f := totalsApp(t)
+	a.requestEvents.maxRows = 300
+	recordServed(a, 301)
+	require.Equal(t, totalsFoldStep, a.requestEvents.totals.folded)
+	a.flushBatch(0, false)
+	records := arrivedRecords(t, f.raws())
+	require.Len(t, records, 1)
+	require.EqualValues(t, 301, records[0].Seen)
+	// The waiting report of a window doesn't hold its table.
+	totals := newVisitorTotals(newToolWords(testTools), nil)
+	defer totals.release()
+	addRequestLoss(requestLoss{PS: 42, WindowID: "w", Sampled: 1, totals: totals})
+	require.Nil(t, takeRequestLoss(42)[0].totals)
+}
+
+// What the table holds is charged to the buffers' budget and given back, and
+// a path that finds no room is left out.
+func TestTotalsAreChargedForWhatTheyHold(t *testing.T) {
+	g := newMemGovernor(1<<30, stubRSS(0), nil)
+	totals := newVisitorTotals(newToolWords(testTools), g)
+	require.EqualValues(t, totalsFixedBytes, g.bufferBytes.Load())
+	row := servedAt(floodTsMs)
+	totals.add(&row)
+	require.EqualValues(t, totalsFixedBytes+totalsChunk*visitorBytes, g.bufferBytes.Load())
+
+	free := int(g.shareBudget) - int(g.bufferBytes.Load())
+	require.True(t, g.tryReserve(free))
+	requestReserveHeld.Add(int64(g.reqReserve))
+	row.Status, row.PathBucket = 404, "/x"
+	totals.add(&row)
+	require.EqualValues(t, 1, totals.at(0).origin4xx)
+	require.Zero(t, totals.at(0).npaths)
+
+	requestReserveHeld.Add(-int64(g.reqReserve))
+	g.release(free)
+	totals.add(&row)
+	require.EqualValues(t, 1, totals.at(0).npaths)
+	require.EqualValues(t, totalsFixedBytes+totalsChunk*visitorBytes+pathsBytes, g.bufferBytes.Load())
+	totals.release()
+	require.Zero(t, g.bufferBytes.Load())
 }
 
 func TestToolWordsAreTheAppsRegex(t *testing.T) {
