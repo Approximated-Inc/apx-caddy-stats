@@ -370,6 +370,7 @@ type StatsApp struct {
 	// Classification, row format, salt, identity and destination remain this app's.
 	httpDeliveryMu      sync.Mutex
 	httpRetired         atomic.Bool
+	unloaded            atomic.Bool // Cleanup ran on an app that never started
 	httpDeliveryPending bool
 	httpDeliveryRunning bool
 	httpDeliveryDone    chan struct{}
@@ -731,6 +732,10 @@ func (a *StatsApp) Cleanup() error {
 		a.retireDomainHealth()
 		corazaApp.CompareAndSwap(a, nil)
 		a.closeIntake()
+		// Its request events never ship either, nor do those of requests that
+		// finish later (finishHTTPRecord): the live instance reports them.
+		a.unloaded.Store(true)
+		a.reportUnshippedEvents()
 		// Layer 4 may keep this app for as long as a connection lasts, and the
 		// table is the only part of it that grows with the number of domains.
 		a.FoldHosts = nil
@@ -742,6 +747,9 @@ func (a *StatsApp) Cleanup() error {
 // Signals coalesce; neither active nor retired request completion waits on I/O.
 func (a *StatsApp) finishHTTPRecord() {
 	if !a.httpRetired.Load() {
+		if a.unloaded.Load() {
+			a.reportUnshippedEvents()
+		}
 		return
 	}
 	a.httpDeliveryMu.Lock()
@@ -1762,13 +1770,12 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 		healthRows = int(healthFrame.lease.records)
 	}
 
-	// request_events: flat drain. reqEventOverflow is observability-only here
-	// (no breaker — the recorder samples under load on its own).
-	var reqEventRows []requestEventRow
-	var reqEventOverflow uint64
-	if a.requestEvents != nil {
-		reqEventRows, reqEventOverflow = a.requestEvents.drain()
-	}
+	// request_events: flat drain (no breaker — the recorder samples under load
+	// on its own). A window that left rows out is reported with this flush.
+	reqEventRows, window := a.drainRequestEvents()
+	defer releaseRequestReserve(window)
+	addRequestLoss(window)
+	lossReports := takeRequestLoss(a.ProxyServerIDValue)
 
 	if a.logger != nil {
 		a.logger.Debug("apx_stats: flushOnce summary",
@@ -1787,14 +1794,14 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 			zap.Int("edge_verify_attempt_rows", len(edgeVerifySnap)),
 			zap.Int("domain_health_rows", healthRows),
 			zap.Int("request_event_rows", len(reqEventRows)),
-			zap.Uint64("request_event_overflow", reqEventOverflow))
+			zap.Uint64("request_event_overflow", window.BufferFull+window.Memory))
 	}
 
 	if len(snap) == 0 && len(uniqSnap) == 0 && len(l4SniSnap) == 0 &&
 		len(ipSnap.topkRows) == 0 && len(ipSnap.sampled) == 0 &&
 		len(ipSnap.prefix) == 0 && len(ipSnap.ipSni) == 0 &&
 		len(fpSnap) == 0 && len(fpIpSnap) == 0 && len(corazaSnap) == 0 &&
-		len(challengeSnap) == 0 && len(challengeLossRows) == 0 && len(edgeVerifySnap) == 0 && len(reqEventRows) == 0 && len(l4BlockSnap) == 0 && len(nodeStateRows) == 0 && healthRows == 0 {
+		len(challengeSnap) == 0 && len(challengeLossRows) == 0 && len(lossReports) == 0 && len(edgeVerifySnap) == 0 && len(reqEventRows) == 0 && len(l4BlockSnap) == 0 && len(nodeStateRows) == 0 && healthRows == 0 {
 		return nil, 0, nil, false
 	}
 
@@ -1802,10 +1809,10 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 		len(ipSnap.topkRows) + len(ipSnap.sampled) +
 		len(ipSnap.prefix) + len(ipSnap.ipSni) +
 		len(fpSnap) + len(fpIpSnap) + len(corazaSnap) +
-		len(challengeSnap) + len(challengeLossRows) + len(edgeVerifySnap) + len(reqEventRows) + len(l4BlockSnap) + len(nodeStateRows) + healthRows
+		len(challengeSnap) + len(challengeLossRows) + len(lossReports) + len(edgeVerifySnap) + len(reqEventRows) + len(l4BlockSnap) + len(nodeStateRows) + healthRows
 	metricBufferSize.Set(float64(rowCount))
 
-	parts, err := encodeBatchFn(batchParts{machineID: a.machineID, nodeStates: nodeStateRows, domainHealth: healthFrame, challengeLoss: challengeLossRows, limits: ingestLimits}, a.ProxyServerIDValue, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, l4BlockSnap)
+	parts, err := encodeBatchFn(batchParts{machineID: a.machineID, nodeStates: nodeStateRows, domainHealth: healthFrame, challengeLoss: challengeLossRows, requestLoss: lossReports, window: window, limits: ingestLimits}, a.ProxyServerIDValue, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, l4BlockSnap)
 	if err != nil {
 		if healthFrame != nil {
 			healthFrame.lease.drop(domainHealthDropEncodeError)
@@ -1816,6 +1823,7 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 			a.logger.Warn("apx_stats: encode batch failed", zap.Error(err))
 		}
 		carry.fail()
+		loseRequestRows(lossReports, window, len(reqEventRows))
 		return nil, 0, nil, false
 	}
 	if healthFrame != nil {
@@ -1829,6 +1837,26 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 		return nil, 0, nil, false
 	}
 	return parts, rowCount, health, true
+}
+
+// drainRequestEvents drains the request events with their window (none with
+// the track off).
+func (a *StatsApp) drainRequestEvents() ([]requestEventRow, requestLoss) {
+	if a.requestEvents == nil {
+		return nil, requestLoss{}
+	}
+	rows, window := a.requestEvents.drain()
+	window.PS, window.MachineID, window.WindowID = a.ProxyServerIDValue, truncateBytes(a.machineID, 64), newRequestWindowID()
+	return rows, window
+}
+
+// reportUnshippedEvents gives up the buffered request events and reports their
+// window, also when none of them was kept.
+func (a *StatsApp) reportUnshippedEvents() {
+	rows, window := a.drainRequestEvents()
+	window.Undelivered = uint64(len(rows))
+	addRequestLoss(window)
+	releaseRequestReserve(window)
 }
 
 // dropRows counts a batch that will not ship. result, when set, labels the
@@ -1991,6 +2019,10 @@ type batchParts struct {
 	domainHealth *domainHealthFrame
 	// challengeLoss rows ship as challenge_loss, stamped with the lost minute.
 	challengeLoss []challengeLossEntry
+	// requestLoss rows report windows that left request events out; window is
+	// this flush's own.
+	requestLoss []requestLoss
+	window      requestLoss
 	// limits splits a flush past them into parts; zero keeps one body.
 	limits batchLimits
 }
@@ -2026,6 +2058,7 @@ func encodeBatchSplit(parts batchParts, proxyServerID uint32, flushTs uint32, sn
 
 func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, uniqSnap map[uniqueKey]map[uint64]struct{}, l4SniSnap map[L4SniKey]*l4SniCounter, ipSnap l4IpSnap, fpSnap map[fingerprintKey]*fingerprintCounter, fpIpSnap map[fingerprintIpKey]*fingerprintCounter, corazaSnap []corazaDetection, challengeSnap map[challengeAttemptKey]uint64, edgeVerifySnap map[edgeVerifyAttemptKey]uint64, reqEventRows []requestEventRow, blockSnapshots ...map[l4BlockKey]uint64) ([]batchPart, error) {
 	split := gz.cut.raw > 0
+	gz.window = parts.window
 	counters := func() error {
 		for k, c := range snap {
 			if err := encodeRow(gz, proxyServerID, k, c); err != nil {
@@ -2165,6 +2198,12 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 		return nil
 	}
 	events := func() error {
+		for _, l := range parts.requestLoss {
+			if err := encodeRequestLossRow(gz, l); err != nil {
+				return err
+			}
+			gz.cur.reports = append(gz.cur.reports, l)
+		}
 		if split {
 			return gz.writeEventsByIP(proxyServerID, reqEventRows)
 		}

@@ -67,8 +67,8 @@ func serveTagged(t *testing.T, key string, modeV2 bool, tags ...string) visitorT
 	})))
 	res.counters = a.counterCount()
 	res.uniques = a.uniqueHashTotal()
-	rows, overflow := a.requestEvents.drain()
-	require.Zero(t, overflow)
+	rows, window := a.requestEvents.drain()
+	require.Zero(t, window.lost())
 	res.rows = rows
 	body, err := encodeBatch(42, 0, nil, nil, nil, l4IpSnap{}, nil, nil, nil, nil, nil, rows)
 	require.NoError(t, err)
