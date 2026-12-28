@@ -265,6 +265,11 @@ type StatsApp struct {
 	intake       sync.RWMutex
 	intakeClosed bool
 
+	// undecided says that Caddy hasn't accepted this app's config, and may
+	// never do so. Until then the app leaves the lists that all apps of the
+	// process share (losses and node states) to the one that serves.
+	undecided atomic.Bool
+
 	overflow         uint64     // count of distinct new keys dropped due to MaxBufferRows
 	overflowLogMu    sync.Mutex // guards overflowLoggedAt (cross-shard)
 	overflowLoggedAt time.Time  // first-overflow log throttle (zero = never logged)
@@ -599,7 +604,11 @@ func (a *StatsApp) Provision(ctx caddy.Context) error {
 		// Another config serves until this one is accepted. The first has
 		// none before it, and its http can start before this app.
 		corazaApp.CompareAndSwap(nil, a)
-		hook.OnActive(func() { corazaApp.Store(a) })
+		a.undecided.Store(true)
+		hook.OnActive(func() {
+			corazaApp.Store(a)
+			a.undecided.Store(false)
+		})
 	} else {
 		corazaApp.Store(a)
 	}
@@ -1744,8 +1753,11 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 	var l4BlockSnap map[l4BlockKey]uint64
 	var nodeStateRows []nodeStateMinute
 	flushTs := uint32(time.Now().Unix() / 60)
+	shared := !a.undecided.Load()
 	if !httpOnly {
-		nodeStateRows = drainNodeStateRows()
+		if shared {
+			nodeStateRows = drainNodeStateRows()
+		}
 		l4SniSnap = a.drainL4SniRows()
 		ipSnap = a.l4IpSnapshot()
 		fpSnap = a.fingerprintSnapshot()
@@ -1754,7 +1766,10 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 		l4BlockSnap = a.l4BlockSnapshot(flushTs)
 	}
 	challengeSnap := a.challengeSnapshot()
-	challengeLossRows := takeChallengeLoss(a.ProxyServerIDValue)
+	var challengeLossRows []challengeLossEntry
+	if shared {
+		challengeLossRows = takeChallengeLoss(a.ProxyServerIDValue)
+	}
 	carry := newChallengeCarry(a.ProxyServerIDValue, challengeSnap, challengeLossRows)
 	edgeVerifySnap := a.edgeVerifySnapshot()
 	var healthFrame *domainHealthFrame
@@ -1775,7 +1790,10 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 	reqEventRows, window := a.drainRequestEvents()
 	defer releaseRequestReserve(window)
 	addRequestLoss(window)
-	lossReports := takeRequestLoss(a.ProxyServerIDValue)
+	var lossReports []requestLoss
+	if shared {
+		lossReports = takeRequestLoss(a.ProxyServerIDValue)
+	}
 
 	if a.logger != nil {
 		a.logger.Debug("apx_stats: flushOnce summary",

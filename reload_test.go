@@ -284,6 +284,67 @@ func TestRecordsWhileAnotherConfigStarts(t *testing.T) {
 	require.Zero(t, a.conns()+a.detections("while it starts")+c.detections("while it starts")+c.detections("afterwards"))
 }
 
+// The losses and node states that wait in the process are delivered by the config that serves. One
+// that is refused in the end, here after its first deliveries, doesn't take them to its own ingest.
+func TestSharedListsWhileAnotherConfigStarts(t *testing.T) {
+	needsHook(t)
+	in, refused, next := newReloadIngest(t), newReloadIngest(t), newReloadIngest(t)
+	reset := func() {
+		takeChallengeLoss(1)
+		takeRequestLoss(1)
+		nodeStates.reset()
+	}
+	reset()
+	t.Cleanup(func() { _ = caddy.Stop(); reset() })
+	add := func(id string) {
+		now := time.Now()
+		addChallengeLoss(1, uint32(now.Unix()/60), 1)
+		addRequestLoss(requestLoss{PS: 1, MachineID: "m", WindowID: id, FirstMs: now.UnixMilli(), LastMs: now.UnixMilli(), Undelivered: 1})
+		nodeStates.mu.Lock()
+		nodeStates.ready = append(nodeStates.ready, nodeStateMinute{ts: uint32(now.Unix() / 60), levelMax: 1})
+		nodeStates.mu.Unlock()
+	}
+	have := func(n int, ingests ...reloadIngest) func() bool {
+		return func() bool {
+			for _, kind := range []any{"challenge_loss", "request_loss", "node_state"} {
+				got := 0
+				for _, i := range ingests {
+					got += i.count(func(row map[string]any) int {
+						if row["_type"] == kind {
+							return 1
+						}
+						return 0
+					})
+				}
+				if got != n {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	slow := bytes.Replace(reloadConfig(in.url, freeLoopbackAddr(t), ""), []byte(`"flush_interval_ms":50`), []byte(`"flush_interval_ms":3600000`), 1)
+	require.NoError(t, caddy.Load(slow, true))
+
+	addr := freeLoopbackAddr(t)
+	done := make(chan error)
+	go func() { done <- caddy.Load(reloadConfig(refused.url, addr, reloadHolds), true) }()
+	<-reloadIn
+	add("1111111111111111")
+	reloadFinish(t, reloadDial(t, addr))
+	arrives(t, "what is its own", func() bool { return refused.conns() == 1 })
+	reloadOut <- struct{}{}
+	require.ErrorContains(t, <-done, "too late")
+	require.True(t, have(0, refused)(), "the refused config has delivered some")
+
+	// The one that served and the next share them, for the old one delivers for some time still.
+	require.NoError(t, caddy.Load(reloadConfig(next.url, freeLoopbackAddr(t), ""), true))
+	arrives(t, "those from before", have(1, in, next))
+	add("2222222222222222")
+	arrives(t, "those that came since", have(2, in, next))
+	require.True(t, have(0, refused)(), "the refused config has delivered some")
+}
+
 // Layer 4 can start before the stats app, and the config fail in between. A connection that it has
 // accepted is recorded by the app that serves, whenever it ends.
 func TestL4RecordsOfAnAppThatNeverStarted(t *testing.T) {
