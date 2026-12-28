@@ -260,6 +260,11 @@ type StatsApp struct {
 	domainHealthRetired atomic.Bool
 	started             atomic.Bool // Start ran; Cleanup retires health otherwise
 
+	// intake is held while a detection or a layer 4 record is written, and
+	// closed before the last delivery collects them (receiver).
+	intake       sync.RWMutex
+	intakeClosed bool
+
 	overflow         uint64     // count of distinct new keys dropped due to MaxBufferRows
 	overflowLogMu    sync.Mutex // guards overflowLoggedAt (cross-shard)
 	overflowLoggedAt time.Time  // first-overflow log throttle (zero = never logged)
@@ -589,7 +594,14 @@ func (a *StatsApp) Provision(ctx caddy.Context) error {
 	// Publish this app to the global Coraza audit-log writer. The writer
 	// is registered by a package init() with no app handle, so it loads
 	// the live app from here. Set last, after all state is initialized.
-	corazaApp.Store(a)
+	if hook, ok := any(ctx).(interface{ OnActive(func()) }); ok {
+		// Another config serves until this one is accepted. The first has
+		// none before it, and its http can start before this app.
+		corazaApp.CompareAndSwap(nil, a)
+		hook.OnActive(func() { corazaApp.Store(a) })
+	} else {
+		corazaApp.Store(a)
+	}
 	return nil
 }
 
@@ -681,7 +693,8 @@ func (a *StatsApp) Stop() error {
 	// Detach from the Coraza audit-log writer first so in-flight Write
 	// calls no-op rather than record into an app that's draining. Only
 	// clear if we're still the published app (a hot-reload may have
-	// already swapped in the replacement app's pointer at its Provision).
+	// already swapped in the replacement app's pointer when its config
+	// was accepted, or at its Provision on a Caddy without that hook).
 	corazaApp.CompareAndSwap(a, nil)
 	start := time.Now()
 	a.stopOnce.Do(func() {
@@ -716,8 +729,10 @@ func (a *StatsApp) Stop() error {
 func (a *StatsApp) Cleanup() error {
 	if !a.started.Load() {
 		a.retireDomainHealth()
-		// corazaApp may keep this app until the next Provision, and the table is
-		// the only part of it that grows with the number of domains.
+		corazaApp.CompareAndSwap(a, nil)
+		a.closeIntake()
+		// Layer 4 may keep this app for as long as a connection lasts, and the
+		// table is the only part of it that grows with the number of domains.
 		a.FoldHosts = nil
 	}
 	return nil
@@ -1615,6 +1630,7 @@ func (a *StatsApp) flushLoop() {
 			if testHookFinalDrain != nil {
 				testHookFinalDrain()
 			}
+			a.closeIntake()
 			parts, _, health, ok := a.drainAndEncodeParts(false)
 			if ok {
 				j := newShipJob(parts, a.cfg.shutdownMaxRetries, health)

@@ -21,10 +21,37 @@ const corazaHeaderExemptionSignature = "APX_HEADER_EXEMPT_TELEMETRY/1"
 
 // corazaApp is the single live StatsApp the audit-log writer hands
 // detections to. RegisterAuditLogWriter is a GLOBAL factory with no app
-// handle, and there is exactly one apx_stats app per process, so the app
-// publishes itself here at Provision and clears it at Stop. The writer
-// does an atomic load and no-ops if nil (unprovisioned / shutting down).
+// handle, so the app of the config that serves is published here: once Caddy
+// has accepted the config, or, on a Caddy that doesn't tell, at Provision. Stop
+// clears it. The writer no-ops if nil (unprovisioned / shutting down).
 var corazaApp atomic.Pointer[StatsApp]
+
+// receiver returns the app that takes a's detections and layer 4 records now,
+// with its intake held: the caller writes them and calls intake.RUnlock. A
+// connection can outlive its config, and layer 4 can start before a does in a
+// config that is refused then. So before a has started and after its last
+// delivery they go to the app that serves. nil means there is none.
+func (a *StatsApp) receiver() *StatsApp {
+	for {
+		a.intake.RLock()
+		live := corazaApp.Load() // under the lock: a closed app has been replaced by now, or nobody follows
+		if !a.intakeClosed && (a.started.Load() || live == nil || live == a) {
+			return a
+		}
+		a.intake.RUnlock()
+		if live == nil || live == a {
+			return nil
+		}
+		a = live
+	}
+}
+
+// closeIntake returns once no record is being written any more.
+func (a *StatsApp) closeIntake() {
+	a.intake.Lock()
+	a.intakeClosed = true
+	a.intake.Unlock()
+}
 
 // corazaAuditWriter implements plugintypes.AuditLogWriter. Selected by
 // the Coraza/Caddy directive `SecAuditLogType apx_stats` (emitted by the
@@ -164,7 +191,12 @@ func (*corazaAuditWriter) Write(al plugintypes.AuditLog) error {
 	if app == nil || al == nil {
 		return nil
 	}
-	for _, ev := range buildCorazaEvents(auditLogAdapter{al}) {
+	events := buildCorazaEvents(auditLogAdapter{al})
+	if app = app.receiver(); app == nil {
+		return nil
+	}
+	defer app.intake.RUnlock()
+	for _, ev := range events {
 		app.RecordCorazaDetection(ev)
 	}
 	return nil

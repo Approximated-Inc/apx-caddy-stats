@@ -1,6 +1,7 @@
 package apxstats
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -558,8 +559,7 @@ func TestFoldHostTableBadEntriesLoadAndServe(t *testing.T) {
 	require.Equal(t, before+3, counterValue(metricFoldHostsDropped))
 }
 
-// A reload refused after the stats app provisioned must not hold its table: the
-// Coraza writer keeps that app published until the next Provision, as it always did.
+// A reload refused after the stats app provisioned must not hold its table.
 func TestFoldHostTableRefusedReloadReleasesTheTable(t *testing.T) {
 	origin, stopOrigin := foldOrigin(t)
 	t.Cleanup(stopOrigin)
@@ -580,9 +580,11 @@ func TestFoldHostTableRefusedReloadReleasesTheTable(t *testing.T) {
 	raw = nil
 	after := heapAfterGC()
 
-	rejected := corazaApp.Load()
-	require.NotSame(t, liveApp, rejected, "the base publishes at Provision, and a refused reload leaves it there")
-	require.Nil(t, rejected.FoldHostTable())
+	if app := corazaApp.Load(); hasHook {
+		require.Same(t, liveApp, app)
+	} else {
+		require.Nil(t, app)
+	}
 	t.Logf("heap before the refused load %d KB, after it and a forced GC %d KB", baseline/1024, after/1024)
 	require.Less(t, int64(after)-int64(baseline), int64(4<<20), "100,000 entries retain over 8 MB when kept")
 
@@ -618,10 +620,13 @@ func TestFoldHostTableRefusedAtStartKeepsAtMostOneTable(t *testing.T) {
 	baseline := heapAfterGC()
 	for i := 0; i < 6; i++ {
 		raw, _ := foldConfig(t, origin, ingest.URL, hugeFoldTable(), foldRules{listen: occupied.Addr().String()})
+		raw = bytes.Replace(raw, []byte(`"apps":{`), []byte(`"apps":{"apx_test_reload":{},`), 1)
 		require.Error(t, caddy.Load(raw, true))
 		raw = nil
+		started := reloadStats.started.Load()
+		reloadStats = nil
 		after := heapAfterGC()
-		t.Logf("refusal %d: stats app started %v, heap %d KB to %d KB", i, corazaApp.Load() == nil, baseline/1024, after/1024)
+		t.Logf("refusal %d: stats app started %v, heap %d KB to %d KB", i, started, baseline/1024, after/1024)
 		require.Less(t, int64(after)-int64(baseline), int64(14<<20), "one table is about 9 MB")
 		require.Equal(t, 200, h.ask(t, "a.fold.test", "/").Status)
 	}

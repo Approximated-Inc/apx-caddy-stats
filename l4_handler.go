@@ -63,7 +63,6 @@ func (h *L4Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error { return ni
 
 func (h *L4Handler) Handle(cx *layer4.Connection, next layer4.Handler) error {
 	sni := readSNIFromCx(cx)
-	h.app.RecordL4Sni(sni)
 
 	// Per-IP tracking (Phase 2). cx.RemoteAddr() returns the
 	// post-PROXY-protocol decoded client address — the Caddy config
@@ -73,7 +72,11 @@ func (h *L4Handler) Handle(cx *layer4.Connection, next layer4.Handler) error {
 	// Empty / unparseable IPs are dropped silently by RecordL4Ip
 	// (indicates a misconfigured route, not a workload signal).
 	ip := readClientIPFromCx(cx)
-	h.app.RecordL4Ip(ip, sni)
+	if app := h.app.receiver(); app != nil {
+		app.RecordL4Sni(sni)
+		app.RecordL4Ip(ip, sni)
+		app.intake.RUnlock()
+	}
 
 	return next.Handle(cx)
 }

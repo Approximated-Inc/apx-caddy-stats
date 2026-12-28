@@ -11,12 +11,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The Coraza writer's pointer across a cluster's life, with no fold table. This
-// file runs unchanged on the commit before fold_hosts, so it pins that nothing here
-// moved for a cluster with no table.
+// The Coraza writer's pointer across a cluster's life, with no fold table. On a
+// Caddy with Context.OnActive it is always the app of the config that serves. On
+// one without, it is that of the last config that was read, and nobody's once that
+// one was refused.
 func TestCorazaWriterPublishLifecycle(t *testing.T) {
-	ingest, _ := captureServer(t, http.StatusOK)
-	t.Cleanup(ingest.Close)
+	ingest := newReloadIngest(t)
 	t.Cleanup(func() { _ = caddy.Stop() })
 
 	config := func(addr string, extra ...any) []byte {
@@ -25,8 +25,9 @@ func TestCorazaWriterPublishLifecycle(t *testing.T) {
 		raw, err := json.Marshal(map[string]any{
 			"admin": map[string]any{"disabled": true, "config": map[string]any{"persist": false}},
 			"apps": map[string]any{
+				"apx_test_reload": map[string]any{},
 				"apx_stats": map[string]any{"proxy_server_id": 89, "hash_salt": "salt",
-					"ingest": map[string]any{"url": ingest.URL, "auth_token": "t", "flush_interval_ms": 50}},
+					"ingest": map[string]any{"url": ingest.url, "auth_token": "t", "flush_interval_ms": 50}},
 				"http": map[string]any{"grace_period": "1s", "servers": map[string]any{"edge": map[string]any{
 					"listen": []string{addr}, "automatic_https": map[string]any{"disable": true},
 					"routes": []any{map[string]any{"handle": []any{
@@ -64,24 +65,58 @@ func TestCorazaWriterPublishLifecycle(t *testing.T) {
 	require.True(t, live.started.Load())
 	serves(second)
 
-	// Refused at provision: the rejected app stays published and never starts.
+	// Refused at provision: only without the hook the live app has lost its place.
 	bad := map[string]any{"handle": []any{map[string]any{"handler": "apx_no_such_handler"}}}
 	require.Error(t, caddy.Load(config(freeLoopbackAddr(t), bad), true))
-	rejected := corazaApp.Load()
-	require.NotSame(t, live, rejected)
-	require.NotNil(t, rejected)
-	require.False(t, rejected.started.Load())
+	if hasHook {
+		require.Same(t, live, corazaApp.Load())
+		detect(t, "refused while read", nil)
+		arrives(t, "refused while read", func() bool { return ingest.detections("refused while read") == 1 })
+	} else {
+		require.Nil(t, corazaApp.Load())
+	}
 	serves(second)
 
-	// Refused at Start, on an occupied listener. Caddy starts apps in map order, so
-	// the replacement either never started and stays published, or started, stopped
-	// and cleared the pointer. Either way the live app isn't republished.
+	// Refused at Start, on an occupied listener. Caddy starts apps in random order, so
+	// the replacement has either started or not. Go on until both were seen.
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer occupied.Close()
-	require.Error(t, caddy.Load(config(occupied.Addr().String()), true))
-	require.NotSame(t, live, corazaApp.Load())
+	for started, tries := map[bool]int{}, 0; len(started) < 2; tries++ {
+		require.Less(t, tries, 200)
+		require.Error(t, caddy.Load(config(occupied.Addr().String()), true))
+		started[reloadStats.started.Load()]++
+		if hasHook {
+			require.Same(t, live, corazaApp.Load())
+		} else {
+			require.Nil(t, corazaApp.Load())
+		}
+	}
+	if hasHook {
+		detect(t, "refused at start", nil)
+		arrives(t, "refused at start", func() bool { return ingest.detections("refused at start") == 1 })
+	}
 	serves(second)
+
+	// Thrown away after all its apps have started.
+	if hasHook {
+		var late map[string]any
+		require.NoError(t, json.Unmarshal(config(freeLoopbackAddr(t)), &late))
+		late["admin"].(map[string]any)["config"].(map[string]any)["load"] = map[string]any{"module": "apx_no_such_loader"}
+		raw, err := json.Marshal(late)
+		require.NoError(t, err)
+		for range 3 {
+			require.ErrorContains(t, caddy.Load(raw, true), "apx_no_such_loader")
+			require.Same(t, live, corazaApp.Load())
+			overload.mu.Lock()
+			owners := len(overload.owners)
+			overload.mu.Unlock()
+			require.Equal(t, 1, owners)
+		}
+		detect(t, "thrown away", nil)
+		arrives(t, "thrown away", func() bool { return ingest.detections("thrown away") == 1 })
+		serves(second)
+	}
 
 	// The next good load publishes again.
 	third := freeLoopbackAddr(t)
@@ -90,6 +125,8 @@ func TestCorazaWriterPublishLifecycle(t *testing.T) {
 	require.NotNil(t, final)
 	require.True(t, final.started.Load())
 	serves(third)
+	detect(t, "after a good load", nil)
+	arrives(t, "after a good load", func() bool { return ingest.detections("after a good load") == 1 })
 
 	// Stop clears the pointer.
 	require.NoError(t, caddy.Stop())
