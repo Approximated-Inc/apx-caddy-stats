@@ -62,10 +62,12 @@ func TestWindowThatLeftRowsOutIsReported(t *testing.T) {
 	share := func(part float64) *memGovernor {
 		g := newMemGovernor(1<<30, stubRSS(0), nil)
 		g.tryReserve(int(part * float64(g.shareBudget)))
+		g.reqReserve = 0 // the reserve is used up
 		return g
 	}
 	ceiling := newMemGovernor(1<<30, stubRSS(0), nil)
 	ceiling.cachedRSS.Store(ceiling.rssCeiling + 1)
+	ceiling.reqReserve = 0
 	blocked := servedAt(0)
 	blocked.Disposition = dispWafBlocked
 

@@ -33,6 +33,9 @@ type requestEventRecorder struct {
 	// ungoverned (tests).
 	gov           *memGovernor
 	reservedBytes int // governor bytes reserved this window; released at drain
+	// reserveHeld is what the rows kept through the governor's reserve hold,
+	// until the flush that drained them has encoded them (releaseReserve).
+	reserveHeld int
 
 	// mode_v2: served rows bypass the seen-threshold sampler entirely
 	// (unsampled) while non-served (blocked/rate-limited/challenge) rows use
@@ -107,18 +110,7 @@ func (r *requestEventRecorder) record(row requestEventRow) {
 	if r.threshold > 0 && r.seen >= r.threshold {
 		factor = r.seen/r.threshold + 1
 	}
-	if r.gov != nil {
-		if pf := pressureSampleFloor(r.gov.pressure()); pf > factor {
-			factor = pf
-		}
-	}
-	keep, rate := sampleDecision(r.seen, factor)
-	r.seen++
-	if keep {
-		r.appendLocked(row, rate)
-	} else {
-		r.window.Sampled++
-	}
+	r.admitLocked(row, &r.seen, factor)
 }
 
 // recordV2Locked applies disposition-aware sampling. Caller holds r.mu.
@@ -126,19 +118,7 @@ func (r *requestEventRecorder) recordV2Locked(row requestEventRow) {
 	if row.Disposition == dispServed {
 		// Served: UNSAMPLED by threshold. Only the governor's pressure floor
 		// can force sampling under memory pressure; the row cap still binds.
-		factor := 1
-		if r.gov != nil {
-			if pf := pressureSampleFloor(r.gov.pressure()); pf > factor {
-				factor = pf
-			}
-		}
-		keep, rate := sampleDecision(r.seen, factor)
-		r.seen++
-		if keep {
-			r.appendLocked(row, rate)
-		} else {
-			r.window.Sampled++
-		}
+		r.admitLocked(row, &r.seen, 1)
 		return
 	}
 
@@ -148,19 +128,31 @@ func (r *requestEventRecorder) recordV2Locked(row requestEventRow) {
 	if r.blockedThreshold > 0 && r.seenBlocked >= r.blockedThreshold {
 		factor = r.seenBlocked/r.blockedThreshold + 1
 	}
+	r.admitLocked(row, &r.seenBlocked, factor)
+}
+
+// admitLocked samples row by its load factor or the governor's pressure
+// floor, whichever is higher, and appends it. While the reserve has room the
+// floor doesn't apply. Caller holds r.mu.
+func (r *requestEventRecorder) admitLocked(row requestEventRow, seen *int, factor int) {
+	reserve := false
 	if r.gov != nil {
 		if pf := pressureSampleFloor(r.gov.pressure()); pf > factor {
-			factor = pf
+			if reserve = r.reserveFits(requestEventRowBytes(&row)); !reserve {
+				factor = pf
+			}
 		}
 	}
-	keep, rate := sampleDecision(r.seenBlocked, factor)
-	r.seenBlocked++
+	keep, rate := sampleDecision(*seen, factor)
+	*seen++
 	if keep {
-		r.appendLocked(row, rate)
+		r.appendLocked(row, rate, reserve)
 	} else {
 		r.window.Sampled++
 	}
 }
+
+func (r *requestEventRecorder) reserveFits(n int) bool { return r.reserveHeld+n <= r.gov.reqReserve }
 
 // sampleDecision applies the deterministic 1-in-factor keep rule for the
 // given per-window seen count. factor<=1 keeps every row at SampleRate=1.
@@ -175,19 +167,25 @@ func sampleDecision(seen, factor int) (keep bool, rate uint16) {
 }
 
 // appendLocked stamps SampleRate and appends row, honoring the row cap and
-// the governor byte budget. Caller holds r.mu.
-func (r *requestEventRecorder) appendLocked(row requestEventRow, rate uint16) {
+// the governor byte budget, or the reserve when asked to or when the governor
+// refuses. Caller holds r.mu.
+func (r *requestEventRecorder) appendLocked(row requestEventRow, rate uint16, reserve bool) {
 	if len(r.rows) >= r.maxRows {
 		r.window.BufferFull++
 		return
 	}
 	if r.gov != nil {
 		n := requestEventRowBytes(&row)
-		if !r.gov.tryReserve(n) {
+		switch {
+		case !reserve && r.gov.tryReserve(n):
+			r.reservedBytes += n
+		case r.reserveFits(n):
+			r.reserveHeld += n
+			r.window.reserve += n
+		default:
 			r.window.Memory++
 			return
 		}
-		r.reservedBytes += n
 	}
 	row.SampleRate = rate
 	r.rows = append(r.rows, row)
@@ -195,7 +193,8 @@ func (r *requestEventRecorder) appendLocked(row requestEventRow, rate uint16) {
 
 // drain swaps out the accumulated rows, releases this window's governor
 // reservation, and resets the window, returning the rows plus the window's
-// request times and what was left out of it.
+// request times and what was left out of it. Rows from the reserve keep their
+// bytes until releaseReserve(window).
 func (r *requestEventRecorder) drain() ([]requestEventRow, requestLoss) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -211,4 +210,14 @@ func (r *requestEventRecorder) drain() ([]requestEventRow, requestLoss) {
 	r.seenBlocked = 0
 	r.window = requestLoss{}
 	return rows, window
+}
+
+// releaseReserve frees what a drained window's rows held of the reserve, once
+// they are encoded or given up. Without any it does nothing, also on nil (track off).
+func (r *requestEventRecorder) releaseReserve(window requestLoss) {
+	if window.reserve > 0 {
+		r.mu.Lock()
+		r.reserveHeld -= window.reserve
+		r.mu.Unlock()
+	}
 }

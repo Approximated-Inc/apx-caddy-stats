@@ -1757,6 +1757,7 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 	// request_events: flat drain (no breaker — the recorder samples under load
 	// on its own). A window that left rows out is reported with this flush.
 	reqEventRows, window := a.drainRequestEvents()
+	defer a.requestEvents.releaseReserve(window)
 	addRequestLoss(window)
 	lossReports := takeRequestLoss(a.ProxyServerIDValue)
 
@@ -1839,6 +1840,7 @@ func (a *StatsApp) reportUnshippedEvents() {
 	rows, window := a.drainRequestEvents()
 	window.Undelivered = uint64(len(rows))
 	addRequestLoss(window)
+	a.requestEvents.releaseReserve(window)
 }
 
 // dropRows counts a batch that will not ship. result, when set, labels the

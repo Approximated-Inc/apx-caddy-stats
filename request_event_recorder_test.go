@@ -85,6 +85,7 @@ func TestRequestEventRecorder_GovernorByteBudget_DropsAndCounts(t *testing.T) {
 	// Exhaust the share budget externally: every row the sampler keeps
 	// must fail tryReserve → dropped + counted in overflow, never appended.
 	g := newMemGovernor(1_000_000, stubRSS(0), nil)
+	g.reqReserve = 0
 	require.True(t, g.tryReserve(int(g.shareBudget)))
 
 	r := newRequestEventRecorder(1_000, 0, g)
@@ -105,6 +106,7 @@ func TestRequestEventRecorder_PressureDrivenSampling(t *testing.T) {
 	// threshold (0) would never sample.
 	g := newMemGovernor(1<<30, stubRSS(0), nil)
 	require.True(t, g.tryReserve(int(float64(g.shareBudget)*0.9)))
+	g.reqReserve = 0 // the reserve is used up
 
 	r := newRequestEventRecorder(100_000, 0, g)
 	const n = 200

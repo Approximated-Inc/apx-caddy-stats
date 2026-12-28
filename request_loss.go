@@ -32,6 +32,8 @@ type requestLoss struct {
 	BufferFull  uint64 `json:"buffer_full"` // the buffer was at its row cap
 	Memory      uint64 `json:"memory"`      // past the buffer's share or the process's ceiling
 	Undelivered uint64 `json:"undelivered"` // kept, but their batch or part never arrived
+
+	reserve int // bytes the kept rows hold of the recorder's reserve
 }
 
 // saw widens the window to a row the recorder was handed.

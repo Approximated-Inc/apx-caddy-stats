@@ -27,6 +27,10 @@ const (
 	// the OOM-prevention backstop under which baseline + buffers +
 	// off-heap (goroutine stacks, mmap'd CRS/geoip pages) must all fit.
 	rssCeilingFraction = 0.80
+	// requestReserveFraction is held back for request rows alone, on top of
+	// both limits: 5 MB of 256, some 10,000 ordinary rows. Without it, whatever
+	// fills the memory for a moment also costs the record of every request in it.
+	requestReserveFraction = 0.02
 
 	// minTotalRAMBytes floors a successful-but-implausible detection so
 	// a bad reading can't produce a tiny/zero budget. 128MB.
@@ -86,6 +90,7 @@ type memGovernor struct {
 	totalRAM    uint64
 	shareBudget uint64 // bufferShareFraction * totalRAM
 	rssCeiling  uint64 // rssCeilingFraction * totalRAM
+	reqReserve  int    // requestReserveFraction * totalRAM, used by the request recorder only
 	baselineRSS uint64 // RSS at construction; pressure() rescales above it
 
 	bufferBytes atomic.Int64  // bytes currently reserved by governed buffers
@@ -105,6 +110,7 @@ func newMemGovernor(totalRAM uint64, readRSS func() (uint64, bool), logger *zap.
 		totalRAM:    totalRAM,
 		shareBudget: uint64(bufferShareFraction * float64(totalRAM)),
 		rssCeiling:  uint64(rssCeilingFraction * float64(totalRAM)),
+		reqReserve:  int(requestReserveFraction * float64(totalRAM)),
 		readRSS:     readRSS,
 		logger:      logger,
 	}
