@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 )
 
 // securityClientIP returns the PROXY-decoded real client IP from
@@ -69,11 +70,10 @@ func frontProxy(r *http.Request) string {
 // The fragment is almost never present in a request-line path, but
 // trimmed defensively.
 //
-// Always cloned (ownedTruncate, never a copy-free passthrough): r.URL.Path
-// is typically a slice of the request line, and even a short query-less
-// path can share a huge backing — absolute-form URI with a long host, or
-// a junk long method, both attacker-craftable — which a buffered
-// passthrough would pin for the whole flush window.
+// Always a copy (ownedText): r.URL.Path is typically a slice of the request
+// line, and even a short query-less path can share a huge backing
+// (absolute-form URI with a long host, or a junk long method, both
+// attacker-craftable), which would stay pinned for the whole flush window.
 func capPath(p string) string {
 	if i := strings.IndexByte(p, '?'); i >= 0 {
 		p = p[:i]
@@ -81,7 +81,7 @@ func capPath(p string) string {
 	if i := strings.IndexByte(p, '#'); i >= 0 {
 		p = p[:i]
 	}
-	return ownedTruncate(strings.ToValidUTF8(p, "\uFFFD"), requestEventPathMaxBytes)
+	return ownedText(p, requestEventPathMaxBytes)
 }
 
 // Limits of the text as sent: invalid bytes are repaired before the cut, since
@@ -91,11 +91,19 @@ const (
 	requestEventUAMaxBytes   = 512
 )
 
-// capUA truncates a user-agent to <=512 bytes UTF-8-safe. Copy-free under
-// the cap (truncateBytes, not ownedTruncate) is safe here: header VALUES
-// are right-sized allocations out of net/textproto / hpack (each value is
-// a string([]byte) copy), never request-line slices — buffering one pins
-// only its own bytes.
-func capUA(ua string) string {
-	return truncateBytes(strings.ToValidUTF8(ua, "\uFFFD"), requestEventUAMaxBytes)
+// capUA truncates a user-agent to <=512 bytes UTF-8-safe, as a copy.
+func capUA(ua string) string { return ownedText(ua, requestEventUAMaxBytes) }
+
+// ownedText returns s as valid UTF-8 of at most max bytes, in memory of its
+// own size: the repair allocates its input's length, and a run of invalid
+// bytes becomes one character. Cut first, so that a visitor's megabyte is
+// neither read nor held.
+func ownedText(s string, max int) string {
+	if len(s) > 4*max {
+		s = s[:4*max]
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	return ownedTruncate(s, max)
 }

@@ -219,9 +219,11 @@ func TestNeverStartedAppReportsItsWholeWindow(t *testing.T) {
 			a, _ := lossApp(t)
 			if gov != nil {
 				gov.cachedRSS.Store(gov.rssCeiling + 1)
+				gov.reqReserve = 0 // the reserve is used up
 			}
 			a.requestEvents = newRequestEventRecorderV2(100, 0, gov)
 			recordServed(a, 50)
+			require.Len(t, a.requestEvents.rows, map[bool]int{true: 50}[gov == nil])
 			require.NoError(t, a.Cleanup())
 			require.EqualValues(t, 50, lost())
 

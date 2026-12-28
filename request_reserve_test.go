@@ -10,8 +10,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// noMemory is a 256 MB machine at one of the governor's limits.
+// noMemory is a 256 MB machine at one of the governor's limits, its reserve free.
 func noMemory(limit string) *memGovernor {
+	requestReserveHeld.Store(0)
 	g := newMemGovernor(256<<20, stubRSS(100<<20), nil)
 	switch limit {
 	case "over the ceiling":
@@ -160,7 +161,7 @@ func TestReserveIsNeverExceeded(t *testing.T) {
 		require.Equal(t, held(rows), w.reserve)
 		most = max(most, before.reserve+w.reserve)
 		kept, lost = kept+len(rows), lost+w.lost()
-		r.releaseReserve(before)
+		releaseRequestReserve(before)
 		before = w
 	}
 	for finished := false; !finished; {
@@ -172,10 +173,10 @@ func TestReserveIsNeverExceeded(t *testing.T) {
 		drain()
 	}
 	drain()
-	r.releaseReserve(before)
+	releaseRequestReserve(before)
 	require.LessOrEqual(t, most, g.reqReserve)
 	require.EqualValues(t, writers*each, uint64(kept)+lost)
-	require.Zero(t, r.reserveHeld)
+	require.Zero(t, requestReserveHeld.Load())
 
 	// Without a drain between them.
 	for i := 0; i < writers; i++ {
@@ -193,6 +194,46 @@ func TestReserveIsNeverExceeded(t *testing.T) {
 	require.Len(t, rows, g.reqReserve/requestEventRowBytes(&row))
 	require.Equal(t, held(rows), w.reserve)
 	require.Positive(t, w.Memory)
+}
+
+// One reserve for the process: the old and the new app of a reload, each with
+// its governor, share it, and what one frees the other may take.
+func TestTwoRecordersShareTheReserve(t *testing.T) {
+	const n = 30_000
+	row := servedAt(floodTsMs)
+	var rs [2]*requestEventRecorder
+	for i := range rs {
+		rs[i] = newRequestEventRecorderV2(200_000, 2000, noMemory("over the ceiling"))
+	}
+	reserve := rs[0].gov.reqReserve
+	room := reserve / requestEventRowBytes(&row)
+	fill := func(rs ...*requestEventRecorder) {
+		var wg sync.WaitGroup
+		for _, r := range rs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < n; i++ {
+					r.record(row)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	fill(rs[:]...)
+	oldRows, old := rs[0].drain()
+	newRows, live := rs[1].drain()
+	require.LessOrEqual(t, old.reserve+live.reserve, reserve)
+	require.Len(t, append(oldRows, newRows...), room)
+	require.EqualValues(t, 2*n-room, old.lost()+live.lost())
+
+	releaseRequestReserve(old)
+	fill(rs[1])
+	rows, again := rs[1].drain()
+	require.Len(t, rows, len(oldRows))
+	releaseRequestReserve(live)
+	releaseRequestReserve(again)
+	require.Zero(t, requestReserveHeld.Load())
 }
 
 // The reserve is taken until the flush has encoded or given up the rows, then

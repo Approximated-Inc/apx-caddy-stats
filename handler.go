@@ -482,7 +482,8 @@ func challengeVhost(r *http.Request) string {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	return truncateBytes(strings.ToLower(host), challengeVhostMaxBytes)
+	// Owned: the host of an absolute-form request line is a slice of that line.
+	return ownedTruncate(strings.ToLower(host), challengeVhostMaxBytes)
 }
 
 // blockReason reports why Caddy itself blocked this request before it
