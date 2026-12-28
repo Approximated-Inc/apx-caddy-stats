@@ -37,7 +37,9 @@ func arrivedReports(t *testing.T, raws [][]byte) (out []requestLoss) {
 func lossApp(t *testing.T) (*StatsApp, *limitIngest) {
 	t.Helper()
 	f := newLimitIngest(t, appMaxBody, appMaxRaw)
+	f.mu.Lock() // the race detector sees no order with a request of another process
 	f.keep = true
+	f.mu.Unlock()
 	a := floodApp(t, f.srv.URL)
 	a.machineID = "m1"
 	return a, f
