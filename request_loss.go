@@ -41,6 +41,7 @@ type requestLoss struct {
 
 	reserve int            // bytes the kept rows hold of the recorder's reserve
 	totals  *visitorTotals // of the window just drained only
+	counted bool           // its recorder counts the visitors of a lossy window
 }
 
 // saw widens the window to a row the recorder was handed.

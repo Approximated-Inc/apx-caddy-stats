@@ -1,8 +1,10 @@
 package apxstats
 
 import (
+	"fmt"
 	"hash/maphash"
 	"io"
+	"math/rand/v2"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -341,13 +343,25 @@ func (l *requestLoss) dropTotals() {
 	l.Visitors, l.ToolVersion, l.totals = 0, "", nil
 }
 
-// totalsWindow is the id a row of the window carries: only one with totals
-// needs it, so that the app doesn't count its rows as well.
-func (l *requestLoss) totalsWindow() string {
-	if l.Visitors == 0 {
+// processMark starts every window name of this process while visitors are
+// counted. Two on one machine tell the app that a process ended, and maybe
+// without its last report.
+var processMark = fmt.Sprintf("%08x-", rand.Uint32())
+
+// rowWindow is the window_id of the window's rows. With the setting on each
+// row has one: the window's own if it lost any, so that the app waits for the
+// report and doesn't count rows and records both, else the bare processMark.
+// A row without is from an image or config that may leave rows out unsaid, and
+// the app then uses no totals.
+func (l *requestLoss) rowWindow() string {
+	switch {
+	case !l.counted:
 		return ""
+	case l.lost() > 0:
+		return l.WindowID
+	default:
+		return processMark
 	}
-	return l.WindowID
 }
 
 // encodeVisitorTotals writes a claimed window's `visitor_total` NDJSON lines:

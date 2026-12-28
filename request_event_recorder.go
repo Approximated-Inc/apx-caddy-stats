@@ -231,7 +231,7 @@ func (r *requestEventRecorder) drain() ([]requestEventRow, requestLoss) {
 
 	rows := r.rows
 	window := r.window
-	window.totals = r.totals
+	window.totals, window.counted = r.totals, r.tool != nil
 	if r.gov != nil && r.reservedBytes > 0 {
 		r.gov.release(r.reservedBytes)
 	}

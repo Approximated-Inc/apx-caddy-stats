@@ -1836,6 +1836,9 @@ func (a *StatsApp) drainRequestEvents() ([]requestEventRow, requestLoss) {
 	}
 	rows, window := a.requestEvents.drain()
 	window.PS, window.MachineID, window.WindowID = a.ProxyServerIDValue, truncateBytes(a.machineID, 64), newRequestWindowID()
+	if window.counted {
+		window.WindowID = processMark + window.WindowID
+	}
 	return rows, window
 }
 
@@ -2200,7 +2203,7 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 			return gz.writeEventsByIP(proxyServerID, reqEventRows)
 		}
 		for _, row := range reqEventRows {
-			if err := encodeWindowRow(gz, proxyServerID, parts.window.totalsWindow(), row); err != nil {
+			if err := encodeWindowRow(gz, proxyServerID, parts.window.rowWindow(), row); err != nil {
 				return err
 			}
 		}

@@ -217,7 +217,7 @@ const groupBufMax = 256 << 10
 // time. A group up to groupBufMax is encoded once into a reused buffer; a
 // larger one is measured row by row first, so no large group is held.
 func (w *partWriter) writeEventsByIP(ps uint32, rows []requestEventRow) error {
-	id := w.window.totalsWindow()
+	id := w.window.rowWindow()
 	idx := make([]int32, len(rows))
 	for i := range idx {
 		idx[i] = int32(i)
@@ -303,7 +303,7 @@ func (w *partWriter) fitsAlone(ps uint32, rows []requestEventRow, g []int32) (bo
 	var row bytes.Buffer
 	for _, i := range g {
 		row.Reset()
-		if err := encodeWindowRow(&row, ps, w.window.totalsWindow(), rows[i]); err != nil {
+		if err := encodeWindowRow(&row, ps, w.window.rowWindow(), rows[i]); err != nil {
 			return false, err
 		}
 		if raw += row.Len(); raw > w.cut.raw || c.n > w.cut.gz {

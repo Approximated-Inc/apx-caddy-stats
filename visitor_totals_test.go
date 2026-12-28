@@ -164,7 +164,7 @@ func judged(t *testing.T, raws [][]byte) (map[visitorHour]*tally, map[int64]bool
 		if r.DefenseExempt {
 			continue
 		}
-		if r.WindowID != "" || r.SampleRate > 1 {
+		if !strings.HasSuffix(r.WindowID, "-") || r.SampleRate > 1 {
 			lost[r.TsMs/hourMs] = true
 		}
 		tallyOf(got, r.ClientIP, r.TsMs).count(r.FrontProxy, r.Disposition, r.Status, r.UA, r.PathBucket)
@@ -318,8 +318,8 @@ func setMaxVisitors(t *testing.T, n int64) {
 	t.Cleanup(func() { totalsMaxVisitors = old })
 }
 
-// With the setting off a window that loses rows sends what it always did, and
-// with it on so does one that loses none.
+// With the setting off a window that loses rows sends what it always did. With
+// it on, one that loses none adds only the process's mark to its rows.
 func TestNothingIsCountedWithoutTheSettingOrALoss(t *testing.T) {
 	bodies := func(tool *VisitorTotalsConfig, maxRows, n int) []byte {
 		a, f := lossApp(t)
@@ -332,13 +332,49 @@ func TestNothingIsCountedWithoutTheSettingOrALoss(t *testing.T) {
 		a.flushBatch(0, false)
 		return regexp.MustCompile(`"window_id":"[0-9a-f]{16}"`).ReplaceAll(bytes.Join(f.raws(), nil), []byte(`"window_id":""`))
 	}
-	require.Equal(t, bodies(nil, 1000, 500), bodies(testTools, 1000, 500), "no loss")
+	mark := []byte(`,"window_id":"` + processMark + `"`)
+	marked := bodies(testTools, 1000, 500)
+	require.Equal(t, 500, bytes.Count(marked, mark))
+	require.Equal(t, bodies(nil, 1000, 500), bytes.ReplaceAll(marked, mark, nil), "no loss")
 	off := bodies(nil, 400, 500)
 	for _, word := range []string{"visitor", "tool_version"} {
 		require.NotContains(t, string(off), word)
 	}
 	require.Equal(t, 1, bytes.Count(off, []byte("window_id")), "only the report names the window")
 	require.NotEqual(t, off, bodies(testTools, 400, 500))
+}
+
+// Every row says whether its machine counts, in every window and from each
+// live app, with or without a loss. The app relies on a row without it being
+// from an image or config that may leave rows out unsaid.
+func TestEveryRowNamesItsProcess(t *testing.T) {
+	require.Regexp(t, `^[0-9a-f]{8}-$`, processMark)
+	for _, split := range []bool{false, true} {
+		a, f := totalsApp(t)
+		b := newTestApp(t, f.srv.URL, "key", func(*StatsApp) {})
+		b.requestEvents = newRequestEventRecorderV2(200_000, 2000, nil)
+		withTotals(b)
+		if split {
+			smallParts(t, 8<<10)
+		}
+		want := map[string]int{processMark: 3}
+		for range 3 {
+			lossyWindow(a, 500, floodTsMs)
+			b.RecordRequestEvent(servedAt(floodTsMs))
+			a.flushBatch(0, false)
+			b.flushBatch(0, false)
+		}
+		got := map[string]int{}
+		for _, r := range wireRows(t, f.raws()) {
+			got[r.WindowID]++
+		}
+		for _, l := range arrivedReports(t, f.raws()) {
+			require.Regexp(t, `^`+processMark+`[0-9a-f]{16}$`, l.WindowID)
+			want[l.WindowID] = 250
+		}
+		require.Len(t, want, 4)
+		require.Equal(t, want, got)
+	}
 }
 
 // The setting reaches the recorder from the config, in mode_v2 only, and a
@@ -455,7 +491,7 @@ func TestTotalsNameTheirHours(t *testing.T) {
 		require.Len(t, left, want)
 		require.EqualValues(t, len(records), arrivedReports(t, f.raws())[0].Visitors)
 		for _, r := range wireRows(t, f.raws()) {
-			require.Equal(t, want > 0, r.WindowID != "")
+			require.Equal(t, arrivedReports(t, f.raws())[0].WindowID, r.WindowID, "also without a claim, as the report may arrive later")
 		}
 	}
 }

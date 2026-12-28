@@ -74,8 +74,8 @@ func encodeRequestEventRow(w io.Writer, ps uint32, row requestEventRow) error {
 	return encodeWindowRow(w, ps, "", row)
 }
 
-// encodeWindowRow adds the window's id as window_id to a row of a window with
-// visitor totals (requestLoss.totalsWindow), and nothing without one.
+// encodeWindowRow adds window (requestLoss.rowWindow) as the row's window_id,
+// and nothing when it is empty.
 func encodeWindowRow(w io.Writer, ps uint32, window string, row requestEventRow) error {
 	var b strings.Builder
 	b.Grow(448)
