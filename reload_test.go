@@ -295,7 +295,13 @@ func TestSharedListsWhileAnotherConfigStarts(t *testing.T) {
 		nodeStates.reset()
 	}
 	reset()
-	t.Cleanup(func() { _ = caddy.Stop(); reset() })
+	interval := overloadSampleInterval
+	overloadSampleInterval = time.Hour
+	t.Cleanup(func() { _ = caddy.Stop(); reset(); overloadSampleInterval = interval })
+	// Without overload control its sampler empties the node states.
+	config := func(url, addr, admin string) []byte {
+		return bytes.Replace(reloadConfig(url, addr, admin), []byte(`"hash_salt":"salt"`), []byte(`"hash_salt":"salt","overload":{"waf":"observe"}`), 1)
+	}
 	add := func(id string) {
 		now := time.Now()
 		addChallengeLoss(1, uint32(now.Unix()/60), 1)
@@ -310,7 +316,7 @@ func TestSharedListsWhileAnotherConfigStarts(t *testing.T) {
 				got := 0
 				for _, i := range ingests {
 					got += i.count(func(row map[string]any) int {
-						if row["_type"] == kind {
+						if row["_type"] == kind && row["level_max"] != 0.0 { // not the sampler's own
 							return 1
 						}
 						return 0
@@ -323,12 +329,12 @@ func TestSharedListsWhileAnotherConfigStarts(t *testing.T) {
 			return true
 		}
 	}
-	slow := bytes.Replace(reloadConfig(in.url, freeLoopbackAddr(t), ""), []byte(`"flush_interval_ms":50`), []byte(`"flush_interval_ms":3600000`), 1)
+	slow := bytes.Replace(config(in.url, freeLoopbackAddr(t), ""), []byte(`"flush_interval_ms":50`), []byte(`"flush_interval_ms":3600000`), 1)
 	require.NoError(t, caddy.Load(slow, true))
 
 	addr := freeLoopbackAddr(t)
 	done := make(chan error)
-	go func() { done <- caddy.Load(reloadConfig(refused.url, addr, reloadHolds), true) }()
+	go func() { done <- caddy.Load(config(refused.url, addr, reloadHolds), true) }()
 	<-reloadIn
 	add("1111111111111111")
 	reloadFinish(t, reloadDial(t, addr))
@@ -338,7 +344,7 @@ func TestSharedListsWhileAnotherConfigStarts(t *testing.T) {
 	require.True(t, have(0, refused)(), "the refused config has delivered some")
 
 	// The one that served and the next share them, for the old one delivers for some time still.
-	require.NoError(t, caddy.Load(reloadConfig(next.url, freeLoopbackAddr(t), ""), true))
+	require.NoError(t, caddy.Load(config(next.url, freeLoopbackAddr(t), ""), true))
 	arrives(t, "those from before", have(1, in, next))
 	add("2222222222222222")
 	arrives(t, "those that came since", have(2, in, next))
