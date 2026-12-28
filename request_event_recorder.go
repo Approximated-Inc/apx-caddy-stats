@@ -16,16 +16,16 @@ import "sync"
 // seen % n == 0, stamped SampleRate=n. The factor grows as the window
 // fills, so a busier window samples harder.
 //
-// Cap: once len(rows) reaches maxRows, kept rows are dropped and counted
-// in overflow. drain swaps out the rows and resets seen + overflow for the
-// next window.
+// Cap: once len(rows) reaches maxRows, kept rows are dropped. Every row left
+// out, for whatever reason, is counted in window (requestLoss), which drain
+// returns with the rows before it starts the next window.
 type requestEventRecorder struct {
 	mu        sync.Mutex
 	rows      []requestEventRow
-	maxRows   int    // cap; drop + overflow past it
-	threshold int    // sample-under-load: emits/window above this -> sample
-	seen      int    // emits considered this window
-	overflow  uint64 // kept rows dropped at cap this window
+	maxRows   int         // cap; drop + overflow past it
+	threshold int         // sample-under-load: emits/window above this -> sample
+	seen      int         // emits considered this window
+	window    requestLoss // request times and rows left out this window
 
 	// gov, when set, byte-bounds the buffer: every kept row reserves its
 	// approximate size via tryReserve (reject -> drop + overflow) and the
@@ -96,6 +96,7 @@ func (r *requestEventRecorder) record(row requestEventRow) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	r.window.saw(&row)
 	if r.modeV2 {
 		r.recordV2Locked(row)
 		return
@@ -115,6 +116,8 @@ func (r *requestEventRecorder) record(row requestEventRow) {
 	r.seen++
 	if keep {
 		r.appendLocked(row, rate)
+	} else {
+		r.window.Sampled++
 	}
 }
 
@@ -133,6 +136,8 @@ func (r *requestEventRecorder) recordV2Locked(row requestEventRow) {
 		r.seen++
 		if keep {
 			r.appendLocked(row, rate)
+		} else {
+			r.window.Sampled++
 		}
 		return
 	}
@@ -152,6 +157,8 @@ func (r *requestEventRecorder) recordV2Locked(row requestEventRow) {
 	r.seenBlocked++
 	if keep {
 		r.appendLocked(row, rate)
+	} else {
+		r.window.Sampled++
 	}
 }
 
@@ -171,13 +178,13 @@ func sampleDecision(seen, factor int) (keep bool, rate uint16) {
 // the governor byte budget. Caller holds r.mu.
 func (r *requestEventRecorder) appendLocked(row requestEventRow, rate uint16) {
 	if len(r.rows) >= r.maxRows {
-		r.overflow++
+		r.window.BufferFull++
 		return
 	}
 	if r.gov != nil {
 		n := requestEventRowBytes(&row)
 		if !r.gov.tryReserve(n) {
-			r.overflow++
+			r.window.Memory++
 			return
 		}
 		r.reservedBytes += n
@@ -187,14 +194,14 @@ func (r *requestEventRecorder) appendLocked(row requestEventRow, rate uint16) {
 }
 
 // drain swaps out the accumulated rows, releases this window's governor
-// reservation, and resets the window (seen and overflow back to zero),
-// returning the rows plus this window's overflow.
-func (r *requestEventRecorder) drain() ([]requestEventRow, uint64) {
+// reservation, and resets the window, returning the rows plus the window's
+// request times and what was left out of it.
+func (r *requestEventRecorder) drain() ([]requestEventRow, requestLoss) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	rows := r.rows
-	overflow := r.overflow
+	window := r.window
 	if r.gov != nil && r.reservedBytes > 0 {
 		r.gov.release(r.reservedBytes)
 	}
@@ -202,6 +209,6 @@ func (r *requestEventRecorder) drain() ([]requestEventRow, uint64) {
 	r.rows = nil
 	r.seen = 0
 	r.seenBlocked = 0
-	r.overflow = 0
-	return rows, overflow
+	r.window = requestLoss{}
+	return rows, window
 }

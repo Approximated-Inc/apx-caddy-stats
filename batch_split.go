@@ -48,10 +48,17 @@ type batchPart struct {
 	// minutes of its non-page challenge rows and the loss rows it holds: a
 	// lost part returns them to the loss map.
 	minutes, losses []challengeLossEntry
+	// reports are the request_loss rows it holds, events its request events
+	// and window theirs: a lost part puts both back (loseRequestRows).
+	reports []requestLoss
+	events  int
+	window  requestLoss
 }
 
-// fail returns the part's challenge minutes and loss rows to the loss map.
+// fail returns the part's challenge minutes and loss rows to the loss map,
+// and reports its request events as lost.
 func (p *batchPart) fail() {
+	loseRequestRows(p.reports, p.window, p.events)
 	for _, e := range p.minutes {
 		addChallengeLoss(e.ps, e.minute, e.count)
 	}
@@ -82,7 +89,8 @@ type partWriter struct {
 	raw        int
 	cur        batchPart
 	parts      []batchPart
-	hold       bool // inside a group cutBefore made room for: never cut
+	window     requestLoss // of the flush's request events
+	hold       bool        // inside a group cutBefore made room for: never cut
 	measure    *gzip.Writer
 }
 
@@ -121,7 +129,11 @@ func (w *partWriter) Write(p []byte) (int, error) {
 	}
 	n, err := w.gz.Write(p)
 	w.raw += n
-	w.cur.rows += bytes.Count(p[:n], newlineBytes)
+	rows := bytes.Count(p[:n], newlineBytes)
+	w.cur.rows += rows
+	if bytes.HasPrefix(p, eventRowPrefix) {
+		w.cur.events += rows
+	}
 	return n, err
 }
 
@@ -174,6 +186,7 @@ func (w *partWriter) close() error {
 		w.cur.body = append([]byte(nil), w.cur.body...)
 	}
 	w.cur.split = w.cut.raw > 0
+	w.cur.window = w.window
 	w.parts = append(w.parts, w.cur)
 	w.cur, w.raw, w.buf = batchPart{}, 0, w.newBuf()
 	return nil
@@ -382,10 +395,10 @@ func rowStarts(body []byte, f func(k int, start []byte)) error {
 }
 
 // halve splits a split part after its first at rows into two bodies, the
-// first shipped first. Each half's health rows, challenge minutes and loss
-// rows are read back from its own rows.
+// first shipped first. Each half's health rows, challenge minutes, loss rows
+// and request events are read back from its own rows.
 func halve(p batchPart, at int) ([2]batchPart, error) {
-	out := [2]batchPart{{split: true}, {split: true}}
+	out := [2]batchPart{{split: true, window: p.window}, {split: true, window: p.window}}
 	zr, err := gzip.NewReader(bytes.NewReader(p.body))
 	if err != nil {
 		return out, err
@@ -436,6 +449,7 @@ var (
 	healthRowPrefix    = []byte(`{"_type":"domain_health"`)
 	challengeRowPrefix = []byte(`{"_type":"challenge_attempt"`)
 	lossRowPrefix      = []byte(`{"_type":"challenge_loss"`)
+	reportRowPrefix    = []byte(`{"_type":"request_loss"`)
 )
 
 // note adds what a row the encoder wrote means to the part's settlement,
@@ -444,6 +458,14 @@ func (p *batchPart) note(row []byte) error {
 	switch {
 	case bytes.HasPrefix(row, healthRowPrefix):
 		p.health++
+	case bytes.HasPrefix(row, eventRowPrefix):
+		p.events++
+	case bytes.HasPrefix(row, reportRowPrefix):
+		var l requestLoss
+		if err := json.Unmarshal(row, &l); err != nil {
+			return err
+		}
+		p.reports = append(p.reports, l)
 	case bytes.HasPrefix(row, challengeRowPrefix), bytes.HasPrefix(row, lossRowPrefix):
 		var r struct {
 			Ts       string `json:"ts"`

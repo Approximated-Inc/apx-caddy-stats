@@ -25,7 +25,7 @@ func pinChallengeMinute(t *testing.T, m uint32) {
 	t.Cleanup(func() { challengeClockMin = old })
 }
 
-// resetChallengeLoss empties the process-wide loss map now and after the test,
+// resetChallengeLoss empties the process-wide loss maps now and after the test,
 // so no test's loss leaks into another test's batches.
 func resetChallengeLoss(t *testing.T) {
 	t.Helper()
@@ -33,6 +33,9 @@ func resetChallengeLoss(t *testing.T) {
 		challengeLoss.mu.Lock()
 		challengeLoss.m = make(map[challengeLossKey]uint64)
 		challengeLoss.mu.Unlock()
+		pendingRequestLoss.mu.Lock()
+		pendingRequestLoss.l = nil
+		pendingRequestLoss.mu.Unlock()
 	}
 	clearLoss()
 	t.Cleanup(clearLoss)

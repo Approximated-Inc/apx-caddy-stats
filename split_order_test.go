@@ -854,7 +854,7 @@ func TestWaitingFlushesLeaveTheNextWindowAsOnMain(t *testing.T) {
 	}
 	r := a.requestEvents
 	r.mu.Lock()
-	rows, overflow, pressure := r.rows, r.overflow, g.pressure()
+	rows, overflow, pressure := r.rows, r.window.BufferFull+r.window.Memory, g.pressure()
 	r.mu.Unlock()
 	r.drain() // a small final flush
 	close(gate)
