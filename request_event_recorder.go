@@ -103,11 +103,13 @@ func (r *requestEventRecorder) record(row requestEventRow) {
 
 	r.window.saw(&row)
 	if r.modeV2 {
+		if r.tool == nil {
+			r.recordV2Locked(row)
+			return
+		}
 		lost := r.window.lost()
 		r.recordV2Locked(row)
-		if r.tool != nil {
-			r.countLocked(&row, r.window.lost() > lost)
-		}
+		r.countLocked(&row, r.window.lost() > lost)
 		return
 	}
 

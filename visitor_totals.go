@@ -86,6 +86,10 @@ type visitorTotal struct {
 // origin requests without a 4xx, and requests that are no tool's.
 type visitorLeft [leftBuckets][2]uint32
 
+// leftIP, "::", is the client IP of the records that carry visitorLeft. A
+// request that claims it as its own is counted there.
+var leftIP = [16]byte{}
+
 func newVisitorTotals(tool *toolWords, gov *memGovernor) *visitorTotals {
 	t := &visitorTotals{tool: tool, gov: gov}
 	if t.off = !t.charge(totalsFixedBytes); !t.off {
@@ -143,7 +147,10 @@ func (t *visitorTotals) add(row *requestEventRow) {
 	is4xx := origin && row.Status >= 400 && row.Status < 500
 	tool := t.isTool(row.UA)
 
-	e := t.visitor(key, is4xx || tool)
+	var e *visitorTotal
+	if key.ip != leftIP {
+		e = t.visitor(key, is4xx || tool)
+	}
 	if e == nil {
 		t.leave(key.ip, count(origin && !is4xx), count(!tool))
 		return
@@ -395,7 +402,7 @@ func encodeVisitorTotals(w io.Writer, l requestLoss) error {
 		return nil
 	}
 	for hour := l.firstHour(); hour <= l.lastHour(); hour++ {
-		start(hour, netip.IPv6Unspecified())
+		start(hour, netip.AddrFrom16(leftIP))
 		numbers("left_other", leftBuckets, func(i int) uint32 { return t.left[i][0] })
 		numbers("left_browser", leftBuckets, func(i int) uint32 { return t.left[i][1] })
 		if err := end(); err != nil {

@@ -489,6 +489,23 @@ func TestTotalsStayInTheReserve(t *testing.T) {
 	require.Positive(t, reports[len(reports)-1].Memory)
 }
 
+// A request from "::" must not take the place of the record of what was left out.
+func TestTheUnspecifiedAddressHasNoRecord(t *testing.T) {
+	a, f := totalsApp(t)
+	a.requestEvents.maxRows = 1
+	for range 3 {
+		row := servedAt(floodTsMs)
+		row.ClientIP = "::"
+		a.RecordRequestEvent(row)
+		a.RecordRequestEvent(servedAt(floodTsMs))
+	}
+	a.flushBatch(0, false)
+	records := arrivedRecords(t, f.raws())
+	require.Len(t, records, 2)
+	require.NotEqual(t, "::", records[0].ClientIP)
+	require.EqualValues(t, 3, records[1].LeftOther[leftBucketOf("::")])
+}
+
 func TestToolWordsAreTheAppsRegex(t *testing.T) {
 	totals := newVisitorTotals(newToolWords(testTools), nil)
 	rng := rand.New(rand.NewSource(3))
