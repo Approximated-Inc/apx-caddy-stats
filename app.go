@@ -365,6 +365,7 @@ type StatsApp struct {
 	// Classification, row format, salt, identity and destination remain this app's.
 	httpDeliveryMu      sync.Mutex
 	httpRetired         atomic.Bool
+	unloaded            atomic.Bool // Cleanup ran on an app that never started
 	httpDeliveryPending bool
 	httpDeliveryRunning bool
 	httpDeliveryDone    chan struct{}
@@ -716,9 +717,10 @@ func (a *StatsApp) Stop() error {
 func (a *StatsApp) Cleanup() error {
 	if !a.started.Load() {
 		a.retireDomainHealth()
-		// Its request events never ship either: the live instance reports them.
-		rows, window := a.drainRequestEvents()
-		loseRequestRows(nil, window, len(rows))
+		// Its request events never ship either, nor do those of requests that
+		// finish later (finishHTTPRecord): the live instance reports them.
+		a.unloaded.Store(true)
+		a.reportUnshippedEvents()
 		// corazaApp may keep this app until the next Provision, and the table is
 		// the only part of it that grows with the number of domains.
 		a.FoldHosts = nil
@@ -730,6 +732,9 @@ func (a *StatsApp) Cleanup() error {
 // Signals coalesce; neither active nor retired request completion waits on I/O.
 func (a *StatsApp) finishHTTPRecord() {
 	if !a.httpRetired.Load() {
+		if a.unloaded.Load() {
+			a.reportUnshippedEvents()
+		}
 		return
 	}
 	a.httpDeliveryMu.Lock()
@@ -1826,6 +1831,14 @@ func (a *StatsApp) drainRequestEvents() ([]requestEventRow, requestLoss) {
 	rows, window := a.requestEvents.drain()
 	window.PS, window.MachineID, window.WindowID = a.ProxyServerIDValue, truncateBytes(a.machineID, 64), newRequestWindowID()
 	return rows, window
+}
+
+// reportUnshippedEvents gives up the buffered request events and reports their
+// window, also when none of them was kept.
+func (a *StatsApp) reportUnshippedEvents() {
+	rows, window := a.drainRequestEvents()
+	window.Undelivered = uint64(len(rows))
+	addRequestLoss(window)
 }
 
 // dropRows counts a batch that will not ship. result, when set, labels the

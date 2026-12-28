@@ -201,6 +201,35 @@ func TestLostBatchIsReportedByTheNextFlush(t *testing.T) {
 	}
 }
 
+// An app that never started reports what it was handed also when no row was
+// kept, and what requests hand it after its Cleanup.
+func TestNeverStartedAppReportsItsWholeWindow(t *testing.T) {
+	lost := func() (n uint64) {
+		for _, l := range takeRequestLoss(9730000) {
+			n += l.lost()
+		}
+		return n
+	}
+	for name, gov := range map[string]*memGovernor{"kept": nil, "none kept": newMemGovernor(1<<30, stubRSS(0), nil)} {
+		t.Run(name, func(t *testing.T) {
+			a, _ := lossApp(t)
+			if gov != nil {
+				gov.cachedRSS.Store(gov.rssCeiling + 1)
+			}
+			a.requestEvents = newRequestEventRecorderV2(100, 0, gov)
+			recordServed(a, 50)
+			require.NoError(t, a.Cleanup())
+			require.EqualValues(t, 50, lost())
+
+			recordServed(a, 5)
+			a.finishHTTPRecord()
+			require.EqualValues(t, 5, lost())
+			a.finishHTTPRecord()
+			require.Empty(t, pendingReports())
+		})
+	}
+}
+
 // Halved after a 413, each half answers for its own rows of the window.
 func TestHalvesReportTheirOwnRows(t *testing.T) {
 	smallParts(t, 1<<20)
