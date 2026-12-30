@@ -342,6 +342,19 @@ carrying it is delivered. A retired instance whose delivery fails hands its
 minutes to whichever instance flushes next. A process exit with an undelivered
 batch, and a crash's unflushed map, are not covered.
 
+## Challenge answers in request logs
+
+With request events enabled in `mode_v2`, a row whose disposition is
+`challenge_*` carries the answer vars the `apx_challenge` handler set, each
+under the var's name without `apx_`: `challenge_answer`,
+`challenge_answer_reason`, `challenge_fetch_mode`, `challenge_fetch_dest`,
+`challenge_fetch_site` and `challenge_prefetch`. All six are JSON strings,
+written after `request_id` (and `upstream_failure_reason`) in that order. A var
+the handler did not set is omitted, so rows from older challenge plugins, and
+passes, which clear the vars, carry none. A var set to `""` (a Sec-Fetch header
+the client did not send) is written as `""`. Each value is cut at 32 bytes.
+Other dispositions never carry these fields.
+
 ## Upstream failure reasons in request logs
 
 With request events enabled in `mode_v2`, failed proxy requests can include

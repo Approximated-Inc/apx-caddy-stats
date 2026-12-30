@@ -338,6 +338,7 @@ func (h *StatsHandler) buildRequestEventRow(r *http.Request, w *recorder, dur ti
 		RequestID:             readRequestID(repl),
 		V2:                    true,
 		DefenseExempt:         h.defenseExempt(r),
+		ChallengeAnswer:       readChallengeAnswerVars(r, disposition),
 	}
 }
 
