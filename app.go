@@ -1648,7 +1648,7 @@ func (a *StatsApp) flushLoop() {
 				testHookFinalDrain()
 			}
 			a.closeIntake()
-			parts, _, health, ok := a.drainAndEncodeParts(false)
+			parts, _, health, ok := a.drainAndEncodePartsWith(false, processExiting())
 			if ok {
 				j := newShipJob(parts, a.cfg.shutdownMaxRetries, health)
 				j.shutdown, j.final = true, true
@@ -1719,6 +1719,10 @@ func (a *StatsApp) drainAndEncode(httpOnly bool) (body []byte, rowCount int, hea
 // the challenge carry, which the shipping paths hand back to the loss map if
 // the part does not arrive.
 func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCount int, health *domainHealthLease, ok bool) {
+	return a.drainAndEncodePartsWith(httpOnly, false)
+}
+
+func (a *StatsApp) drainAndEncodePartsWith(httpOnly, forceGate bool) (parts []batchPart, rowCount int, health *domainHealthLease, ok bool) {
 	perShardInitialCap := a.cfg.maxBuffer / (8 * shardCount)
 	if perShardInitialCap < 8 {
 		perShardInitialCap = 8
@@ -1752,11 +1756,14 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 	var corazaSnap []corazaDetection
 	var l4BlockSnap map[l4BlockKey]uint64
 	var nodeStateRows []nodeStateMinute
-	flushTs := uint32(time.Now().Unix() / 60)
+	var gateRow *wafGateRow
+	nowSec := uint32(time.Now().Unix())
+	flushTs := nowSec / 60
 	shared := !a.undecided.Load()
 	if !httpOnly {
 		if shared {
 			nodeStateRows = drainNodeStateRows()
+			gateRow = wafGate.take(nowSec, forceGate)
 		}
 		l4SniSnap = a.drainL4SniRows()
 		ipSnap = a.l4IpSnapshot()
@@ -1819,7 +1826,7 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 		len(ipSnap.topkRows) == 0 && len(ipSnap.sampled) == 0 &&
 		len(ipSnap.prefix) == 0 && len(ipSnap.ipSni) == 0 &&
 		len(fpSnap) == 0 && len(fpIpSnap) == 0 && len(corazaSnap) == 0 &&
-		len(challengeSnap) == 0 && len(challengeLossRows) == 0 && len(lossReports) == 0 && len(edgeVerifySnap) == 0 && len(reqEventRows) == 0 && len(l4BlockSnap) == 0 && len(nodeStateRows) == 0 && healthRows == 0 {
+		len(challengeSnap) == 0 && len(challengeLossRows) == 0 && len(lossReports) == 0 && len(edgeVerifySnap) == 0 && len(reqEventRows) == 0 && len(l4BlockSnap) == 0 && len(nodeStateRows) == 0 && gateRow == nil && healthRows == 0 {
 		return nil, 0, nil, false
 	}
 
@@ -1828,10 +1835,16 @@ func (a *StatsApp) drainAndEncodeParts(httpOnly bool) (parts []batchPart, rowCou
 		len(ipSnap.prefix) + len(ipSnap.ipSni) +
 		len(fpSnap) + len(fpIpSnap) + len(corazaSnap) +
 		len(challengeSnap) + len(challengeLossRows) + len(lossReports) + len(edgeVerifySnap) + len(reqEventRows) + len(l4BlockSnap) + len(nodeStateRows) + healthRows
+	if gateRow != nil {
+		rowCount++
+	}
 	metricBufferSize.Set(float64(rowCount))
 
-	parts, err := encodeBatchFn(batchParts{machineID: a.machineID, nodeStates: nodeStateRows, domainHealth: healthFrame, challengeLoss: challengeLossRows, requestLoss: lossReports, window: window, limits: ingestLimits}, a.ProxyServerIDValue, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, l4BlockSnap)
+	parts, err := encodeBatchFn(batchParts{machineID: a.machineID, nodeStates: nodeStateRows, wafGate: gateRow, domainHealth: healthFrame, challengeLoss: challengeLossRows, requestLoss: lossReports, window: window, limits: ingestLimits}, a.ProxyServerIDValue, flushTs, snap, uniqSnap, l4SniSnap, ipSnap, fpSnap, fpIpSnap, corazaSnap, challengeSnap, edgeVerifySnap, reqEventRows, l4BlockSnap)
 	if err != nil {
+		if gateRow != nil {
+			wafGate.onDrop(gateRow.total)
+		}
 		if healthFrame != nil {
 			healthFrame.lease.drop(domainHealthDropEncodeError)
 		}
@@ -2034,6 +2047,7 @@ func encodeBatch(proxyServerID uint32, flushTs uint32, snap map[Key]*Counter, un
 type batchParts struct {
 	machineID    string
 	nodeStates   []nodeStateMinute
+	wafGate      *wafGateRow
 	domainHealth *domainHealthFrame
 	// challengeLoss rows ship as challenge_loss, stamped with the lost minute.
 	challengeLoss []challengeLossEntry
@@ -2250,6 +2264,16 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 		}
 		return nil
 	}
+	wafGateEnc := func() error {
+		if parts.wafGate == nil {
+			return nil
+		}
+		if err := encodeWafGateRow(gz, proxyServerID, parts.machineID, parts.wafGate); err != nil {
+			return err
+		}
+		gz.cur.wafGateTotal = parts.wafGate.total
+		return nil
+	}
 	health := func() error {
 		if parts.domainHealth == nil {
 			return nil
@@ -2266,9 +2290,9 @@ func encodeRowsTo(gz *partWriter, parts batchParts, proxyServerID uint32, flushT
 	// then what could speak against an IP (WAF detections, TLS fingerprints,
 	// layer 4 traffic). A lost part drops the parts after it, so no IP's
 	// errors or detections arrive without its passes and its events.
-	order := []func() error{counters, uniques, l4, fingerprints, coraza, challenges, edgeVerify, events, blocks, nodeStates, health}
+	order := []func() error{counters, uniques, l4, fingerprints, coraza, challenges, edgeVerify, events, blocks, nodeStates, wafGateEnc, health}
 	if split {
-		order = []func() error{health, nodeStates, blocks, challenges, counters, uniques, edgeVerify, events, coraza, fingerprints, l4}
+		order = []func() error{health, nodeStates, wafGateEnc, blocks, challenges, counters, uniques, edgeVerify, events, coraza, fingerprints, l4}
 	}
 	for _, f := range order {
 		if err := f(); err != nil {

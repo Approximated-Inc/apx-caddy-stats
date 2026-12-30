@@ -53,11 +53,17 @@ type batchPart struct {
 	reports []requestLoss
 	events  int
 	window  requestLoss
+	// wafGateTotal is the cumulative total of any waf_gate row in this part,
+	// so a dropped part can reset last-sent state and retry on the next flush.
+	wafGateTotal uint64
 }
 
 // fail returns the part's challenge minutes and loss rows to the loss map,
 // and reports its request events as lost.
 func (p *batchPart) fail() {
+	if p.wafGateTotal > 0 {
+		wafGate.onDrop(p.wafGateTotal)
+	}
 	loseRequestRows(p.reports, p.window, p.events)
 	for _, e := range p.minutes {
 		addChallengeLoss(e.ps, e.minute, e.count)
@@ -450,6 +456,7 @@ var (
 	challengeRowPrefix = []byte(`{"_type":"challenge_attempt"`)
 	lossRowPrefix      = []byte(`{"_type":"challenge_loss"`)
 	reportRowPrefix    = []byte(`{"_type":"request_loss"`)
+	wafGateRowPrefix   = []byte(`{"_type":"waf_gate"`)
 )
 
 // note adds what a row the encoder wrote means to the part's settlement,
@@ -458,6 +465,26 @@ func (p *batchPart) note(row []byte) error {
 	switch {
 	case bytes.HasPrefix(row, healthRowPrefix):
 		p.health++
+	case bytes.HasPrefix(row, wafGateRowPrefix):
+		var r struct {
+			Why    map[string]uint64 `json:"why"`
+			Missed map[string]uint64 `json:"missed"`
+			Closed map[string]uint64 `json:"closed"`
+		}
+		if err := json.Unmarshal(row, &r); err != nil {
+			return err
+		}
+		var total uint64
+		for _, n := range r.Why {
+			total += n
+		}
+		for _, n := range r.Missed {
+			total += n
+		}
+		for _, n := range r.Closed {
+			total += n
+		}
+		p.wafGateTotal = total
 	case bytes.HasPrefix(row, eventRowPrefix):
 		p.events++
 	case bytes.HasPrefix(row, reportRowPrefix):
@@ -509,7 +536,11 @@ func newShipJob(parts []batchPart, retries int, health *domainHealthLease) *ship
 // holding health rows settles: released, or dropped counting the health
 // rows lost.
 func (j *shipJob) settle(p batchPart, ok bool, reason domainHealthDropReason) {
-	if !ok {
+	if ok {
+		if p.wafGateTotal > 0 {
+			wafGate.onAck(p.wafGateTotal)
+		}
+	} else {
 		p.fail()
 		j.healthLost += p.health
 	}
